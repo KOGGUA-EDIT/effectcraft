@@ -69,10 +69,16 @@ impl EffectcraftApp {
         }
     }
 
-    /// The preview includes audio and the comp has something audible.
+    /// The composition and time offset to mix audio from for `comp` at `t`.
+    pub(super) fn audio_target(&self, comp: ItemId, t: Tick) -> (ItemId, Tick) {
+        audio::audio_target(&self.session.project, comp, &self.session.state.open_comps, t, self.session.prefs.audio.play_root_comp_audio)
+    }
+
+    /// The preview includes audio and the comp (or its root comp when enabled) has something audible.
     pub(super) fn audio_plays(&self) -> bool {
         let (Some(pl), Some(cid)) = (self.playback.plan, self.session.active_comp_id()) else { return false };
-        pl.audio && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, cid)
+        let (target, _) = self.audio_target(cid, self.session.time());
+        pl.audio && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, target)
     }
 
     /// Start audio preview from comp time `t` when [`Self::audio_plays`] and an output device
@@ -81,15 +87,21 @@ impl EffectcraftApp {
         self.audio = None;
         self.meter.clipped = [false; 2];
         let (Some(pl), Some(cid)) = (self.playback.plan, self.session.active_comp_id()) else { return };
-        let Some(c) = self.session.project.comp_arc(cid).filter(|_| self.audio_plays()) else { return };
+        let (target, offset) = self.audio_target(cid, t);
+        let Some(c) =
+            self.session.project.comp_arc(cid).filter(|_| pl.audio && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, target))
+        else {
+            return;
+        };
         let out = audio::AudioOutput::from_prefs(&self.session.prefs);
         let Some(dev) = self.hooks.audio_device.as_ref().and_then(|f| f(&out)) else { return };
         let mix = self.session.prefs.audio.preview_sample_rate;
         let fr = c.frame_rate;
-        match audio::AudioPlayback::start_at_speed(
+        match audio::AudioPlayback::start_at_speed_with_offset(
             dev,
             self.render_source(),
-            cid,
+            target,
+            offset,
             t,
             fr.tick_of(pl.start),
             fr.tick_of(pl.end + 1),
@@ -105,7 +117,8 @@ impl EffectcraftApp {
     /// Audio scrubbing: play the frame of `comp` at `t` (see [`audio::AudioScrub`]), opening the
     /// output on first use. Silent comps and missing devices do nothing.
     pub fn scrub_audio(&mut self, comp: ItemId, t: Tick, now: f64) {
-        if self.playback.playing || !effectcraft_engine::render::audio::comp_has_audio(&self.session.project, comp) {
+        let (target, offset) = self.audio_target(comp, t);
+        if self.playback.playing || !effectcraft_engine::render::audio::comp_has_audio(&self.session.project, target) {
             return;
         }
         if self.scrub.is_none() {
@@ -122,7 +135,7 @@ impl EffectcraftApp {
         let src = self.render_source();
         let mix = self.session.prefs.audio.preview_sample_rate;
         if let Some(s) = &mut self.scrub {
-            s.play(&src, comp, t, mix, now);
+            s.play(&src, target, t + offset, mix, now);
         }
     }
 

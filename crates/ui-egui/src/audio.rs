@@ -204,6 +204,9 @@ pub struct AudioPlayback {
     /// (no threads).
     state: Arc<Mutex<Feeder>>,
     comp: ItemId,
+    /// Offset added to active comp time to obtain `comp`'s time (non-zero when playing a parent
+    /// composition's audio from inside a precomp).
+    offset: Tick,
     mix: u32,
     pub rate: u32,
     pub span: PlaySpan,
@@ -247,7 +250,7 @@ impl AudioPlayback {
     /// and its composition clock follow this speed; the physical device rate stays unchanged.
     #[allow(clippy::too_many_arguments)]
     pub fn start_at_speed(
-        mut device: Box<dyn AudioDevice>,
+        device: Box<dyn AudioDevice>,
         src: RenderSource,
         comp: ItemId,
         start: Tick,
@@ -257,8 +260,29 @@ impl AudioPlayback {
         mix_rate: u32,
         speed: f64,
     ) -> Result<AudioPlayback, String> {
+        Self::start_at_speed_with_offset(device, src, comp, Tick::ZERO, start, wa, wb, looping, mix_rate, speed)
+    }
+
+    /// Start mixing `comp` over `start` / `[wa, wb)` while reporting clock times shifted by
+    /// `-offset` (used when mixing a root composition while viewing a nested precomp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_at_speed_with_offset(
+        mut device: Box<dyn AudioDevice>,
+        src: RenderSource,
+        comp: ItemId,
+        offset: Tick,
+        start: Tick,
+        wa: Tick,
+        wb: Tick,
+        looping: bool,
+        mix_rate: u32,
+        speed: f64,
+    ) -> Result<AudioPlayback, String> {
         let rate = device.sample_rate().max(8000);
         let mix = if mix_rate == 0 { rate } else { mix_rate.clamp(8000, 192_000) };
+        let start = start + offset;
+        let wa = wa + offset;
+        let wb = wb + offset;
         let timeline = PreviewRate::new(rate, speed, start)?;
         let span = timeline.span(start, wa, wb, looping);
         let feed = Arc::new(AudioFeed::default());
@@ -266,7 +290,7 @@ impl AudioPlayback {
         let state = Arc::new(Mutex::new(Feeder { src, cursor: span.start, generation: 0 }));
         if cfg!(target_arch = "wasm32") {
             // The device takes samples only in `pump`, which fills the queue first.
-            let mut p = AudioPlayback { feed: feed.clone(), device, stop, thread: None, state, comp, mix, rate, span, timeline };
+            let mut p = AudioPlayback { feed: feed.clone(), device, stop, thread: None, state, comp, offset, mix, rate, span, timeline };
             p.device.start(feed)?;
             p.pump();
             return Ok(p);
@@ -292,7 +316,7 @@ impl AudioPlayback {
                 .map_err(|e| e.to_string())?
         };
         device.start(feed.clone())?;
-        Ok(AudioPlayback { feed, device, stop, thread: Some(thread), state, comp, mix, rate, span, timeline })
+        Ok(AudioPlayback { feed, device, stop, thread: Some(thread), state, comp, offset, mix, rate, span, timeline })
     }
 
     /// Every UI frame while playing: on wasm32 mix ahead into the feed (what the feeder thread
@@ -343,12 +367,12 @@ impl AudioPlayback {
     /// The comp sample index audible now, expressed at the device's rate.
     pub fn clock(&self) -> i64 {
         let sample = clock_sample(&self.span, self.feed.consumed(), self.device.latency_frames());
-        if self.timeline.normal() { sample } else { self.timeline.time(sample).to_units_floor(i64::from(self.rate)) }
+        if self.timeline.normal() && self.offset == Tick::ZERO { sample } else { self.clock_time().to_units_floor(i64::from(self.rate)) }
     }
 
     /// Composition time under the audible output sample, including preview speed and latency.
     pub fn clock_time(&self) -> Tick {
-        self.timeline.time(clock_sample(&self.span, self.feed.consumed(), self.device.latency_frames()))
+        self.timeline.time(clock_sample(&self.span, self.feed.consumed(), self.device.latency_frames())) - self.offset
     }
 
     pub fn finished(&self) -> bool {
@@ -368,6 +392,46 @@ impl Drop for AudioPlayback {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The composition and time offset to mix for `comp` at comp time `at`.
+///
+/// When `follow_root` is true and `comp` is nested inside parent compositions on the same
+/// timeline chain (preferring comps opened most recently in `open_comps`), walks upstream
+/// through unstretched (100 %) precomp layers and sums their `start_time` offsets so audio
+/// from the root composition and its sibling layers stays audible and in sync.
+///
+/// Returns `(target_comp, offset)` such that `target_time = active_time + offset`.
+/// Stops walking at a cycle, a depth limit, or a time-stretched / reversed parent layer.
+pub fn audio_target(project: &Project, comp: ItemId, open_comps: &[ItemId], at: Tick, follow_root: bool) -> (ItemId, Tick) {
+    if !follow_root {
+        return (comp, Tick::ZERO);
+    }
+    let mut visited = HashSet::from([comp]);
+    let mut cur = comp;
+    let mut cur_time = at;
+    let mut offset = Tick::ZERO;
+    for _ in 0..32 {
+        let ups: Vec<ItemId> =
+            project.comps().filter(|(_, c)| c.layers.iter().any(|l| l.source == LayerSource::Comp { item: cur })).map(|(id, _)| *id).collect();
+        let Some(parent_id) = open_comps.iter().rev().find(|o| ups.contains(o)).or_else(|| ups.first()).copied() else { break };
+        if !visited.insert(parent_id) {
+            break;
+        }
+        let Some(parent) = project.comp(parent_id) else { break };
+        let is_unit = |l: &Layer| (l.effective_stretch() - 100.0).abs() < 1e-9;
+        // Prefer an unstretched reference active at `cur_time`; fall back to the first unstretched one.
+        let layer = parent
+            .layers
+            .iter()
+            .find(|l| l.source == LayerSource::Comp { item: cur } && is_unit(l) && l.is_active_at(l.comp_time(cur_time)))
+            .or_else(|| parent.layers.iter().find(|l| l.source == LayerSource::Comp { item: cur } && is_unit(l)));
+        let Some(l) = layer else { break };
+        offset += l.start_time;
+        cur_time = l.comp_time(cur_time);
+        cur = parent_id;
+    }
+    (cur, offset)
 }
 
 /// Whether `new` sounds different from `old` for `comp`: a layer's timing, source, Audio / Solo /
@@ -878,6 +942,146 @@ mod tests {
         // After the hold time the peak marker follows the falling level.
         m.update([0.0, 0.0], 3.0);
         assert!(m.peak_db[0] < -10.0, "{}", m.peak_db[0]);
+    }
+
+    #[test]
+    fn audio_target_walks_root_and_sums_offsets() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::{Comp, build};
+
+        let mut p = Project::default();
+        let inner_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(5.0));
+        let inner = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner_comp.into()));
+
+        let mut mid_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(10.0));
+        let mut l_inner = build::layer(&mut p, &mid_comp, "Inner", LayerSource::Comp { item: inner }, (0, 0), None);
+        l_inner.start_time = Tick::from_seconds_f64(2.0);
+        l_inner.in_point = Tick::from_seconds_f64(2.0);
+        l_inner.out_point = Tick::from_seconds_f64(7.0);
+        mid_comp.layers = vec![l_inner].into();
+        let mid = p.add_item("Mid", Label::Sandstone, None, ItemKind::Comp(mid_comp.into()));
+
+        let mut root_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(20.0));
+        let mut l_mid = build::layer(&mut p, &root_comp, "Mid", LayerSource::Comp { item: mid }, (0, 0), None);
+        l_mid.start_time = Tick::from_seconds_f64(3.0);
+        l_mid.in_point = Tick::from_seconds_f64(3.0);
+        l_mid.out_point = Tick::from_seconds_f64(13.0);
+        root_comp.layers = vec![l_mid].into();
+        let root = p.add_item("Root", Label::Sandstone, None, ItemKind::Comp(root_comp.into()));
+
+        assert_eq!(audio_target(&p, inner, &[root, mid, inner], Tick::from_seconds_f64(1.0), false), (inner, Tick::ZERO));
+        assert_eq!(
+            audio_target(&p, inner, &[root, mid, inner], Tick::from_seconds_f64(1.0), true),
+            (root, Tick::from_seconds_f64(5.0)),
+            "should walk inner -> mid -> root and sum start_time offsets"
+        );
+
+        // Stopping at a stretched parent keeps timing and pitch consistent.
+        if let Some(l) = p.comp_mut(root).and_then(|c| c.layers.first_mut()) {
+            l.stretch = 200.0;
+        }
+        assert_eq!(
+            audio_target(&p, inner, &[root, mid, inner], Tick::from_seconds_f64(1.0), true),
+            (mid, Tick::from_seconds_f64(2.0)),
+            "should stop walking when the parent layer is time-stretched"
+        );
+    }
+
+    #[test]
+    fn audio_target_prefers_active_layer_and_handles_cycles() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::{Comp, build};
+
+        let mut p = Project::default();
+        let inner_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(4.0));
+        let inner = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner_comp.into()));
+
+        let mut root_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(20.0));
+        let mut l1 = build::layer(&mut p, &root_comp, "Inner 1", LayerSource::Comp { item: inner }, (0, 0), None);
+        l1.start_time = Tick::from_seconds_f64(1.0);
+        l1.in_point = Tick::from_seconds_f64(1.0);
+        l1.out_point = Tick::from_seconds_f64(5.0);
+        let mut l2 = build::layer(&mut p, &root_comp, "Inner 2", LayerSource::Comp { item: inner }, (0, 0), None);
+        l2.start_time = Tick::from_seconds_f64(10.0);
+        l2.in_point = Tick::from_seconds_f64(10.0);
+        l2.out_point = Tick::from_seconds_f64(14.0);
+        root_comp.layers = vec![l1, l2].into();
+        let root = p.add_item("Root", Label::Sandstone, None, ItemKind::Comp(root_comp.into()));
+
+        assert_eq!(audio_target(&p, inner, &[root, inner], Tick::from_seconds_f64(2.0), true), (root, Tick::from_seconds_f64(1.0)));
+
+        // Direct cycle must terminate cleanly.
+        let mut cyc = Project::default();
+        let c1_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(4.0));
+        let c1 = cyc.add_item("C1", Label::Sandstone, None, ItemKind::Comp(c1_comp.into()));
+        let mut c2_comp = Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(4.0));
+        let l_c1 = build::layer(&mut cyc, &c2_comp, "C1", LayerSource::Comp { item: c1 }, (0, 0), None);
+        c2_comp.layers = vec![l_c1].into();
+        let c2 = cyc.add_item("C2", Label::Sandstone, None, ItemKind::Comp(c2_comp.into()));
+        let l_c2 = {
+            let c1_clone = cyc.comp(c1).cloned().unwrap();
+            build::layer(&mut cyc, &c1_clone, "C2", LayerSource::Comp { item: c2 }, (0, 0), None)
+        };
+        cyc.comp_mut(c1).unwrap().layers.push(l_c2);
+        let (target, _) = audio_target(&cyc, c1, &[c2, c1], Tick::ZERO, true);
+        assert!(target == c1 || target == c2);
+    }
+
+    #[test]
+    fn playback_clock_subtracts_root_offset() {
+        use effectcraft_engine::color::Label;
+        use effectcraft_engine::project::Comp;
+        use effectcraft_engine::render::LayerCache;
+
+        struct Silence;
+        impl effectcraft_engine::render::FootageSource for Silence {
+            fn frame(&self, _: ItemId, _: &effectcraft_engine::project::Footage, _: Tick) -> Option<Arc<effectcraft_engine::raster::Image>> {
+                None
+            }
+        }
+        struct Dev;
+        impl AudioDevice for Dev {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn start(&mut self, _: Arc<AudioFeed>) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+
+        let mut p = Project::default();
+        let cid = p.add_item("Root", Label::Sandstone, None, ItemKind::Comp(Comp::new(64, 36, FrameRate::new(30, 1), Tick::from_seconds_f64(10.0)).into()));
+        let src = RenderSource {
+            project: Arc::new(p),
+            footage: Arc::new(Silence),
+            expr: None,
+            layer_cache: Arc::new(LayerCache::default()),
+            gpu: None,
+            gpu_display: false,
+            disk: None,
+        };
+        let pb = AudioPlayback::start_at_speed_with_offset(
+            Box::new(Dev),
+            src,
+            cid,
+            Tick::from_seconds_f64(5.0),
+            Tick::from_seconds_f64(1.0),
+            Tick::ZERO,
+            Tick::from_seconds_f64(4.0),
+            true,
+            0,
+            1.0,
+        )
+        .unwrap();
+        assert!((pb.clock_time().seconds() - 1.0).abs() < 1e-4, "got {}s", pb.clock_time().seconds());
+        assert_eq!(pb.clock(), 48_000);
+        // Advance 1 second (48 000 samples).
+        pb.feed.consumed.store(48_000, Ordering::Relaxed);
+        assert!((pb.clock_time().seconds() - 2.0).abs() < 1e-4, "got {}s", pb.clock_time().seconds());
+        // Advance 3 seconds (wraps inside [0, 4)).
+        pb.feed.consumed.store(144_000, Ordering::Relaxed);
+        assert!((pb.clock_time().seconds() - 0.0).abs() < 1e-4, "got {}s", pb.clock_time().seconds());
     }
 }
 

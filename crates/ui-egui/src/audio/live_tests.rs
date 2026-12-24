@@ -59,6 +59,7 @@ fn playback(footage: Arc<dyn FootageSource>) -> AudioPlayback {
         thread: None,
         state: Arc::new(Mutex::new(Feeder { src, cursor: 24, generation: 0 })),
         comp: cid,
+        offset: Tick::ZERO,
         mix: 48000,
         rate: 48000,
         span: PlaySpan { start: 24, wa: 16, wb: 64, looping: false },
