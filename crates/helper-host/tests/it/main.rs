@@ -23,6 +23,7 @@ fn manifest(id: &str, params: Vec<PluginParam>) -> PluginManifest {
         author: String::new(),
         description: String::new(),
         overlay: false,
+        margin: 0,
         params,
     }
 }

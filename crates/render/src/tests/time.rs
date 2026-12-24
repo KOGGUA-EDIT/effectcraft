@@ -239,6 +239,7 @@ fn abi2_plugin_layers_key_on_layer_time() {
         author: String::new(),
         description: String::new(),
         overlay: false,
+        margin: 0,
         params: vec![],
     };
 
