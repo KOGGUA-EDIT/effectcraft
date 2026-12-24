@@ -256,7 +256,7 @@ impl WasmPlugin {
                 let band_h = band_end - band_start;
                 let band_px = w * band_h as usize;
                 let mut inst = self.take()?;
-                let Some(rows_fn) = inst.render_rows else {
+                let Some(ref rows_fn) = inst.render_rows else {
                     self.give_back(inst);
                     return Err("missing ec_render_rows export".into());
                 };
@@ -279,7 +279,7 @@ impl WasmPlugin {
                     buf.extend_from_slice(&v.to_le_bytes());
                 }
                 inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
-                if let Some(set_masks) = inst.set_masks {
+                if let Some(ref set_masks) = inst.set_masks {
                     let masks_ptr = (base + params_bytes + band_px * 16) as i32;
                     set_masks.call(&mut inst.store, (masks_ptr, masks_slice.len() as i32)).map_err(|e| format!("ec_set_masks trapped: {e}"))?;
                 }
@@ -542,7 +542,7 @@ impl EffectPlugin for WasmPlugin {
             return Err("overlay buffer exceeds 32-bit address space".into());
         }
         let mut inst = self.take()?;
-        let Some(overlay_fn) = inst.overlay else {
+        let Some(ref overlay_fn) = inst.overlay else {
             self.give_back(inst);
             return Ok(Vec::new());
         };

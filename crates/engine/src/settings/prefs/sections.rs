@@ -135,6 +135,8 @@ page!(Appearance {
     brightness: f64 = 0.0,
     /// The size of the whole interface in percent (75–200), on top of the display's own scale.
     ui_scale: u32 = 100,
+    /// Subtle vertical gradient on panel headers, menu bar, tools bar, and effect headers.
+    panel_gradients: bool = true,
     /// Open Quick Apply in a compact bar by the pointer.
     quick_apply_at_pointer: bool = false,
     use_label_color_for_handles: bool = true,
@@ -206,6 +208,9 @@ page!(Audio {
     output_left: u32 = 1,
     output_right: u32 = 2,
     preview_sample_rate: u32 = 48_000,
+    /// When previewing or scrubbing inside a pre-composition, play the root composition's
+    /// audio mix on the same timeline chain so parent/sibling audio remains audible.
+    play_root_comp_audio: bool = false,
 });
 
 page!(Disk {

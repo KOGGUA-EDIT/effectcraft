@@ -456,11 +456,11 @@ fn plugin_viewer_overlay(
         return;
     }
     let params = effectcraft_engine::effects::flatten_params(g, &mut |pr| ectx.value(layer, pr));
-    let flat = flatten_params(m, &params, [0.0, 0.0], 1.0);
+    let layer_size = ectx.effect_bounds(layer).0;
+    let flat = flatten_params(m, &params, [0.0, 0.0], 1.0, layer_size);
     let texts = flatten_texts(m, &params);
     let pp = PluginParams { manifest: m, flat: &flat, texts: &texts };
     let layer_time = layer.layer_time(ectx.time).seconds();
-    let layer_size = ectx.effect_bounds(layer).0;
     let Ok(raw_ops) = pl.overlay(&pp, layer_time, layer_size) else { return };
     let ops = sanitize_overlay_ops(raw_ops);
     if ops.is_empty() {

@@ -165,9 +165,19 @@ pub(crate) fn catalog_characters(language: &str) -> Vec<char> {
     panels.chain(super::effects::characters(language)).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
 }
 
+/// Every English key in the built-in UI catalog (used to export external language pack templates).
+pub(super) fn english_keys() -> Vec<&'static str> {
+    catalog("zh-hans").map_or_else(Vec::new, |c| c.keys().copied().collect())
+}
+
+/// Built-in UI translation for `(language, key)`, without external pack overrides.
+pub(super) fn lookup_builtin(language: &str, key: &str) -> Option<&'static str> {
+    catalog(language).and_then(|c| c.get(key).copied())
+}
+
 /// Translate one interface string: the current language's row for `text`, or `text` itself.
 pub fn tr(text: &str) -> &str {
-    catalog(current()).and_then(|c| c.get(text)).copied().unwrap_or(text)
+    super::external::lookup_ui(text).or_else(|| catalog(current()).and_then(|c| c.get(text)).copied()).unwrap_or(text)
 }
 
 /// Translate an interface string that carries values: each `{}` takes the next argument. A missing
@@ -1984,6 +1994,7 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Appearance", "外观"),
     ("Brightness", "亮度"),
     ("UI Scale", "界面缩放"),
+    ("Panel Gradients", "面板渐变"),
     ("Labels and Colors", "标签和颜色"),
     ("Use Label Color for Layer Handles and Paths", "将标签颜色用于图层手柄和路径"),
     ("Use Label Color for Related Tabs", "将标签颜色用于相关选项卡"),

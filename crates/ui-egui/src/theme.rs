@@ -108,6 +108,8 @@ pub struct Tokens {
     pub gap: f32,
     pub tab_h: f32,
     pub row_h: f32,
+    /// Whether panel headers, menu bar, tools bar, and effect headers draw a vertical gradient.
+    pub panel_gradients: bool,
 }
 
 /// WCAG 2 relative luminance of an opaque sRGB colour (alpha is ignored).
@@ -192,6 +194,7 @@ impl Tokens {
             gap: 4.0,
             tab_h: 30.0,
             row_h: 19.0,
+            panel_gradients: true,
         };
         match kind {
             ThemeKind::Dark => dark,
@@ -272,6 +275,7 @@ impl Tokens {
     /// Appearance settings: brightness and label colours.
     pub fn from_prefs(p: &effectcraft_engine::prefs::Prefs, kind: ThemeKind) -> Tokens {
         let mut t = Tokens::for_kind(kind).with_brightness(p.appearance.brightness as f32);
+        t.panel_gradients = p.appearance.panel_gradients;
         for (i, l) in effectcraft_color::Label::ALL.iter().enumerate() {
             let [r, g, b] = p.label_rgb(*l);
             t.labels[i] = Color32::from_rgb(r, g, b);

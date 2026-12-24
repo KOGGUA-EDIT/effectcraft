@@ -434,6 +434,9 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
             if let Some(contents) = l.props.sub_mut("contents") {
                 effectcraft_project::build::upgrade_shape_contents(&mut effectcraft_project::build::Ids(&mut next), contents);
             }
+            if let Some(text) = l.props.sub_mut("text") {
+                effectcraft_project::build::upgrade_text_animators(&mut effectcraft_project::build::Ids(&mut next), text);
+            }
             let Some(fx) = l.props.sub_mut("effects") else { continue };
             for n in &mut fx.children {
                 let effectcraft_project::Node::Group(g) = n else { continue };

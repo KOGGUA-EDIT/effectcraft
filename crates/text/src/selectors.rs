@@ -6,7 +6,8 @@
 //! selectors; the formulas themselves are our own.
 //!
 //! * **Range**: Start / End / Offset over `n` units, Shape (Square with Smoothness, Ramp Up /
-//!   Down, Triangle, Round, Smooth), Ease High / Low, Amount, Randomize Order.
+//!   Down, Triangle, Round, Smooth, Bounce, Elastic, Back, Expo, Sine, Sharp, Wave, with optional
+//!   horizontal Reverse), Ease High / Low, Amount, Randomize Order.
 //! * **Wiggly**: smooth seeded noise in time (Wiggles/Second, Temporal Phase) and across units
 //!   (Correlation, Spatial Phase), mapped to Min..Max Amount, per dimension unless Lock Dimensions.
 //! * **Modes** combine each selector with the selectors above it.
@@ -21,6 +22,13 @@ pub enum Shape {
     Triangle,
     Round,
     Smooth,
+    Bounce,
+    Elastic,
+    Back,
+    Expo,
+    Sine,
+    Sharp,
+    Wave,
 }
 
 impl Shape {
@@ -31,6 +39,13 @@ impl Shape {
             3 => Shape::Triangle,
             4 => Shape::Round,
             5 => Shape::Smooth,
+            6 => Shape::Bounce,
+            7 => Shape::Elastic,
+            8 => Shape::Back,
+            9 => Shape::Expo,
+            10 => Shape::Sine,
+            11 => Shape::Sharp,
+            12 => Shape::Wave,
             _ => Shape::Square,
         }
     }
@@ -111,6 +126,23 @@ impl BasedOn {
     }
 }
 
+/// Tunable parameters for extended Range Selector curve shapes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveParams {
+    /// Cycles / bounces across the range (default 2.0).
+    pub freq: f64,
+    /// Amplitude / tension scale factor (1.0 = 100%, 0.0..=3.0).
+    pub strength: f64,
+    /// Exponential damping rate for Bounce / Elastic (default 5.0).
+    pub decay: f64,
+}
+
+impl Default for CurveParams {
+    fn default() -> Self {
+        CurveParams { freq: 2.0, strength: 1.0, decay: 5.0 }
+    }
+}
+
 /// Evaluated Range Selector parameters (fractions of the unit count, not percent).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Range {
@@ -120,6 +152,10 @@ pub struct Range {
     /// -1..1.
     pub amount: f64,
     pub shape: Shape,
+    /// Horizontally mirror the shape profile (`f -> 1.0 - f`).
+    pub reverse: bool,
+    /// Frequency / strength / decay parameters for extended curves.
+    pub curve: CurveParams,
     /// 0..1 (Square only): width of the soft edge in units.
     pub smoothness: f64,
     /// -1..1.
@@ -129,12 +165,31 @@ pub struct Range {
 
 impl Default for Range {
     fn default() -> Self {
-        Range { start: 0.0, end: 1.0, offset: 0.0, amount: 1.0, shape: Shape::Square, smoothness: 1.0, ease_high: 0.0, ease_low: 0.0 }
+        Range {
+            start: 0.0,
+            end: 1.0,
+            offset: 0.0,
+            amount: 1.0,
+            shape: Shape::Square,
+            reverse: false,
+            curve: CurveParams::default(),
+            smoothness: 1.0,
+            ease_high: 0.0,
+            ease_low: 0.0,
+        }
     }
 }
 
-/// Shape profile over the range (`f` = 0 at Start, 1 at End).
+/// Shape profile over the range (`f` = 0 at Start, 1 at End) using [`CurveParams::default`].
 pub fn shape_value(shape: Shape, f: f64) -> f64 {
+    shape_value_with(shape, f, CurveParams::default())
+}
+
+/// Shape profile over the range (`f` = 0 at Start, 1 at End) with custom frequency / strength / decay.
+pub fn shape_value_with(shape: Shape, f: f64, params: CurveParams) -> f64 {
+    let freq = params.freq.clamp(0.1, 20.0);
+    let s = params.strength.clamp(0.0, 3.0);
+    let decay = params.decay.clamp(0.0, 20.0);
     match shape {
         Shape::Square => {
             if (0.0..=1.0).contains(&f) {
@@ -144,8 +199,85 @@ pub fn shape_value(shape: Shape, f: f64) -> f64 {
             }
         }
         // Ramps hold their end values outside the range (cascades animate Offset across it).
+        // Extended ramps settle toward 0 as `f` sweeps from 1 down to 0 (`Offset: -100% -> 100%`),
+        // so parameterizing `u = 1 - f` places bounce / spring / overshoot right at arrival.
         Shape::RampUp => f.clamp(0.0, 1.0),
         Shape::RampDown => 1.0 - f.clamp(0.0, 1.0),
+        Shape::Bounce => {
+            if f <= 0.0 {
+                0.0
+            } else if f >= 1.0 {
+                1.0
+            } else {
+                let u = 1.0 - f;
+                let w = std::f64::consts::TAU * freq;
+                let phase = w * u;
+                let taper = 1.0 - u.powi(4);
+                if phase <= std::f64::consts::FRAC_PI_2 {
+                    (phase.cos() * (-decay * 0.25 * u).exp()).clamp(0.0, 1.0)
+                } else {
+                    let ub = u - std::f64::consts::FRAC_PI_2 / w;
+                    (phase.cos().abs() * (-decay * ub).exp() * s * 0.65 * taper).clamp(0.0, 1.0)
+                }
+            }
+        }
+        Shape::Elastic => {
+            if f <= 0.0 {
+                0.0
+            } else if f >= 1.0 {
+                1.0
+            } else {
+                let u = 1.0 - f;
+                let w = std::f64::consts::TAU * freq;
+                let phase = w * u;
+                let taper = 1.0 - u.powi(4);
+                let raw = phase.cos() * (-decay * u).exp() * taper;
+                let v = if phase > std::f64::consts::FRAC_PI_2 { raw * s } else { raw };
+                v.clamp(-1.0, 1.0)
+            }
+        }
+        Shape::Back => {
+            if f <= 0.0 {
+                0.0
+            } else if f >= 1.0 {
+                1.0
+            } else {
+                let u = 1.0 - f;
+                let c1 = 1.70158 * s;
+                let c3 = c1 + 1.0;
+                let d = u - 1.0;
+                let eased = 1.0 + c3 * d * d * d + c1 * d * d;
+                (1.0 - eased).clamp(-1.0, 1.0)
+            }
+        }
+        Shape::Expo => {
+            if f <= 0.0 {
+                0.0
+            } else if f >= 1.0 {
+                1.0
+            } else {
+                let u = 1.0 - f;
+                let k = 10.0 * s;
+                let eased = if k < 1e-4 { u } else { (1.0 - 2.0_f64.powf(-k * u)) / (1.0 - 2.0_f64.powf(-k)) };
+                (1.0 - eased).clamp(0.0, 1.0)
+            }
+        }
+        Shape::Sine => {
+            if f <= 0.0 {
+                0.0
+            } else if f >= 1.0 {
+                1.0
+            } else {
+                let base = 0.5 - 0.5 * (std::f64::consts::PI * f).cos();
+                if s <= 1.0 {
+                    f + (base - f) * s
+                } else if f < 0.5 {
+                    0.5 * (2.0 * base).powf(s)
+                } else {
+                    1.0 - 0.5 * (2.0 * (1.0 - base)).powf(s)
+                }
+            }
+        }
         _ if !(0.0..=1.0).contains(&f) => 0.0,
         Shape::Triangle => 1.0 - (2.0 * f - 1.0).abs(),
         Shape::Round => (1.0 - (2.0 * f - 1.0).powi(2)).max(0.0).sqrt(),
@@ -153,14 +285,30 @@ pub fn shape_value(shape: Shape, f: f64) -> f64 {
             let t = 1.0 - (2.0 * f - 1.0).abs();
             t * t * (3.0 - 2.0 * t)
         }
+        Shape::Sharp => {
+            let t = 1.0 - (2.0 * f - 1.0).abs();
+            t.powf(1.0 + s)
+        }
+        Shape::Wave => (s * (std::f64::consts::TAU * freq * f).sin()).clamp(-1.0, 1.0),
     }
+}
+
+/// Shape profile with optional horizontal mirror (`f -> 1.0 - f`) using [`CurveParams::default`].
+pub fn profile_value(shape: Shape, f: f64, reverse: bool) -> f64 {
+    profile_value_with(shape, f, reverse, CurveParams::default())
+}
+
+/// Shape profile with optional horizontal mirror (`f -> 1.0 - f`) and custom curve parameters.
+pub fn profile_value_with(shape: Shape, f: f64, reverse: bool, params: CurveParams) -> f64 {
+    shape_value_with(shape, if reverse { 1.0 - f } else { f }, params)
 }
 
 /// Ease High / Low remap of a selection value `v` (0..1): positive values slow the change near
 /// the fully selected (high) or unselected (low) end, negative values make it more abrupt. A cubic
 /// Bezier `y(t)` with control values `(1 - low)/3` and `1 - (1 - high)/3`; monotonic for -1..1.
+/// Overshoot values outside `0..=1` pass through unchanged.
 pub fn ease(v: f64, high: f64, low: f64) -> f64 {
-    if high == 0.0 && low == 0.0 {
+    if (high == 0.0 && low == 0.0) || !(0.0..=1.0).contains(&v) {
         return v;
     }
     let t = v.clamp(0.0, 1.0);
@@ -199,12 +347,14 @@ pub fn range_value(r: &Range, i: usize, n: usize) -> f64 {
             if e - s <= 1e-12 {
                 // Degenerate range: ramps step at the point, others select nothing.
                 match shape {
-                    Shape::RampUp => f64::from(u8::from(c >= s)),
-                    Shape::RampDown => f64::from(u8::from(c < s)),
+                    Shape::RampUp | Shape::Bounce | Shape::Elastic | Shape::Back | Shape::Expo | Shape::Sine => {
+                        f64::from(u8::from(if r.reverse { c < s } else { c >= s }))
+                    }
+                    Shape::RampDown => f64::from(u8::from(if r.reverse { c >= s } else { c < s })),
                     _ => 0.0,
                 }
             } else {
-                ease(shape_value(shape, (c - s) / (e - s)), r.ease_high, r.ease_low)
+                ease(profile_value_with(shape, (c - s) / (e - s), r.reverse, r.curve), r.ease_high, r.ease_low)
             }
         }
     };
@@ -346,9 +496,147 @@ mod tests {
         assert!(ease(0.9, 1.0, 0.0) > 0.9);
         // Negative makes it abrupt.
         assert!(ease(0.1, 0.0, -1.0) > 0.1);
+        // Overshoot outside 0..=1 passes through unchanged.
+        assert_eq!(ease(-0.25, 1.0, 1.0), -0.25);
+        assert_eq!(ease(1.25, 1.0, 1.0), 1.25);
         // Monotonic.
         let v: Vec<f64> = (0..=20).map(|i| ease(i as f64 / 20.0, -1.0, 1.0)).collect();
         assert!(v.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn extended_curve_shape_indices_and_reverse() {
+        let all = [
+            Shape::Square,
+            Shape::RampUp,
+            Shape::RampDown,
+            Shape::Triangle,
+            Shape::Round,
+            Shape::Smooth,
+            Shape::Bounce,
+            Shape::Elastic,
+            Shape::Back,
+            Shape::Expo,
+            Shape::Sine,
+            Shape::Sharp,
+            Shape::Wave,
+        ];
+        for (idx, expected) in all.iter().enumerate() {
+            assert_eq!(Shape::from_index(idx as u32), *expected);
+        }
+        assert_eq!(Shape::from_index(all.len() as u32), Shape::Square);
+
+        for ramp in [Shape::Bounce, Shape::Elastic, Shape::Back, Shape::Expo, Shape::Sine] {
+            assert_eq!(shape_value(ramp, -0.5), 0.0);
+            assert_eq!(shape_value(ramp, 0.0), 0.0);
+            assert_eq!(shape_value(ramp, 1.0), 1.0);
+            assert_eq!(shape_value(ramp, 1.5), 1.0);
+            assert_eq!(profile_value(ramp, -0.5, true), 1.0);
+            assert_eq!(profile_value(ramp, 1.5, true), 0.0);
+            for k in 0..=20 {
+                let f = k as f64 / 20.0;
+                assert!((profile_value(ramp, f, true) - shape_value(ramp, 1.0 - f)).abs() < 1e-12, "{ramp:?} at {f}");
+            }
+            assert_eq!(range_value(&r(0.5, 0.5, ramp), 0, 4), 0.0);
+            assert_eq!(range_value(&r(0.5, 0.5, ramp), 3, 4), 1.0);
+            let rev = Range { reverse: true, ..r(0.5, 0.5, ramp) };
+            assert_eq!(range_value(&rev, 0, 4), 1.0);
+            assert_eq!(range_value(&rev, 3, 4), 0.0);
+        }
+
+        // Degenerate RampDown also flips under reverse.
+        let rd_rev = Range { reverse: true, ..r(0.5, 0.5, Shape::RampDown) };
+        assert_eq!(range_value(&rd_rev, 0, 4), 0.0);
+        assert_eq!(range_value(&rd_rev, 3, 4), 1.0);
+
+        for pulse in [Shape::Sharp, Shape::Wave] {
+            assert_eq!(shape_value(pulse, -0.1), 0.0);
+            assert_eq!(shape_value(pulse, 1.1), 0.0);
+            assert_eq!(range_value(&r(0.5, 0.5, pulse), 0, 4), 0.0);
+            assert_eq!(range_value(&r(0.5, 0.5, pulse), 3, 4), 0.0);
+        }
+    }
+
+    #[test]
+    fn extended_curve_shape_profiles() {
+        // Bounce stays bounded in [0, 1] and rebounds after first arrival (u=0.125 -> f=0.875).
+        assert!((0..=100).all(|k| (0.0..=1.0).contains(&shape_value(Shape::Bounce, k as f64 / 100.0))));
+        assert!(shape_value(Shape::Bounce, 0.75) > shape_value(Shape::Bounce, 0.875));
+
+        // Elastic oscillates below 0 (overshoot) and above 0.
+        let el: Vec<f64> = (1..100).map(|k| shape_value(Shape::Elastic, k as f64 / 100.0)).collect();
+        assert!(el.iter().any(|&v| v < 0.0) && el.iter().any(|&v| v > 0.0));
+        assert!(el.iter().all(|&v| (-1.0..=1.0).contains(&v)));
+
+        // Back overshoots below 0.
+        assert!((1..100).any(|k| shape_value(Shape::Back, k as f64 / 100.0) < 0.0));
+
+        // Expo drops below linear.
+        assert!(shape_value(Shape::Expo, 0.5) < 0.5);
+
+        // Sine is a symmetric S-curve.
+        assert!((shape_value(Shape::Sine, 0.5) - 0.5).abs() < 1e-12);
+        assert!(shape_value(Shape::Sine, 0.25) < 0.25);
+        assert!(shape_value(Shape::Sine, 0.75) > 0.75);
+
+        // Sharp peaks at 0.5 and stays strictly below Smooth at 0.25.
+        assert!((shape_value(Shape::Sharp, 0.5) - 1.0).abs() < 1e-12);
+        assert!(shape_value(Shape::Sharp, 0.25) < shape_value(Shape::Smooth, 0.25));
+
+        // Wave hits +1, 0, -1 at default freq=2 (0.125, 0.25, 0.375) and freq=1 (0.25, 0.5, 0.75).
+        assert!((shape_value(Shape::Wave, 0.125) - 1.0).abs() < 1e-12);
+        assert!(shape_value(Shape::Wave, 0.25).abs() < 1e-12);
+        assert!((shape_value(Shape::Wave, 0.375) + 1.0).abs() < 1e-12);
+        assert!((profile_value(Shape::Wave, 0.125, true) + 1.0).abs() < 1e-12);
+        let one_hz = CurveParams { freq: 1.0, ..Default::default() };
+        assert!((shape_value_with(Shape::Wave, 0.25, one_hz) - 1.0).abs() < 1e-12);
+        assert!(shape_value_with(Shape::Wave, 0.5, one_hz).abs() < 1e-12);
+        assert!((shape_value_with(Shape::Wave, 0.75, one_hz) + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn extended_curve_params_tune_bounce_and_elastic() {
+        let peak = |shape, p, lo, hi| (lo..=hi).map(|k| shape_value_with(shape, k as f64 / 200.0, p).abs()).fold(0.0_f64, f64::max);
+        let zero = CurveParams { strength: 0.0, ..Default::default() };
+        let soft = CurveParams { strength: 0.5, ..Default::default() };
+        let hard = CurveParams { strength: 2.0, ..Default::default() };
+        let damped = CurveParams { decay: 10.0, ..Default::default() };
+        for shape in [Shape::Bounce, Shape::Elastic] {
+            // u > 0.125 corresponds to f < 0.875 (k <= 174 out of 200).
+            assert!(peak(shape, zero, 1, 174) < 1e-12, "{shape:?} strength=0 should not rebound");
+            assert!(peak(shape, hard, 1, 174) > peak(shape, soft, 1, 174), "{shape:?} higher strength increases rebound");
+            assert!(peak(shape, damped, 1, 140) < peak(shape, CurveParams::default(), 1, 140), "{shape:?} higher decay damps later rebound");
+        }
+        let crossings = |shape, freq| {
+            let p = CurveParams { freq, ..Default::default() };
+            let vals: Vec<f64> = (1..200).map(|k| shape_value_with(shape, k as f64 / 200.0, p)).collect();
+            vals.windows(2).filter(|w| w[0].signum() != w[1].signum() && w[0] != 0.0).count()
+        };
+        assert!(crossings(Shape::Elastic, 4.0) > crossings(Shape::Elastic, 1.0));
+        let bounces = |freq| {
+            let p = CurveParams { freq, decay: 2.0, ..Default::default() };
+            let vals: Vec<f64> = (1..200).map(|k| shape_value_with(Shape::Bounce, k as f64 / 200.0, p)).collect();
+            vals.windows(3).filter(|w| w[1] > w[0] && w[1] > w[2]).count()
+        };
+        assert!(bounces(4.0) > bounces(1.0));
+    }
+
+    #[test]
+    fn extended_curve_params_tune_back_expo_sharp_and_wave() {
+        let zero = CurveParams { strength: 0.0, ..Default::default() };
+        let strong = CurveParams { strength: 2.0, ..Default::default() };
+        let min_back = |p| (1..100).map(|k| shape_value_with(Shape::Back, k as f64 / 100.0, p)).fold(1.0_f64, f64::min);
+        assert!(min_back(zero) >= 0.0);
+        assert!(min_back(strong) < min_back(CurveParams::default()));
+
+        assert!((shape_value_with(Shape::Expo, 0.5, zero) - 0.5).abs() < 1e-12);
+        assert!(shape_value_with(Shape::Expo, 0.5, strong) < shape_value_with(Shape::Expo, 0.5, CurveParams::default()));
+
+        assert!((shape_value_with(Shape::Sharp, 0.25, zero) - shape_value(Shape::Triangle, 0.25)).abs() < 1e-12);
+        assert!(shape_value_with(Shape::Sharp, 0.25, strong) < shape_value_with(Shape::Sharp, 0.25, CurveParams::default()));
+
+        let half_wave = CurveParams { freq: 1.0, strength: 0.5, ..Default::default() };
+        assert!((shape_value_with(Shape::Wave, 0.25, half_wave) - 0.5).abs() < 1e-12);
     }
 
     #[test]

@@ -1080,6 +1080,9 @@ Animation
     Blur In | layer.applyTextPreset {"preset":"blurIn"}
     Jitter | layer.applyTextPreset {"preset":"jitter"}
     Drop In Lines | layer.applyTextPreset {"preset":"dropInLines"}
+    Bounce Drop | layer.applyTextPreset {"preset":"bounceDrop"}
+    Elastic Pop | layer.applyTextPreset {"preset":"elasticPop"}
+    Wave Ripple | layer.applyTextPreset {"preset":"waveRipple"}
   ---
   Add Keyframe | anim.addKeyframe
   Toggle Hold Keyframe | keys.toggleHold

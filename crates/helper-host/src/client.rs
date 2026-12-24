@@ -14,11 +14,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams};
+use effectcraft_effects::plugin::{
+    EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParamKind, PluginParams, UiDrawOp, UiEvent, UiEventResponse,
+};
 
 use crate::blocklist;
 use crate::frames::Exchange;
-use crate::protocol::{HELPER_ARG, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, parse_reply, request_line};
+use crate::protocol::{HELPER_ARG, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, b64_decode, parse_reply, request_line};
 
 /// How deep renders through one helper may nest (an effect asking for its input, which another
 /// effect of the same helper renders, ...).
@@ -28,6 +30,7 @@ const MAX_RESTARTS_PER_MINUTE: usize = 5;
 /// A helper idle for longer than this is pinged before it is used again.
 const HEARTBEAT_AFTER: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+const UI_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest piece of a helper's stderr logged as one line (longer lines are logged in parts).
 const MAX_LOG_LINE: u64 = 64 << 10;
 
@@ -284,6 +287,35 @@ impl Helper {
         }
     }
 
+    fn try_take_turn(&self, limit: Duration) -> Option<TurnGuard<'_>> {
+        let me = std::thread::current().id();
+        let deadline = Instant::now().checked_add(limit);
+        let mut t = lock(&self.turn);
+        loop {
+            match t.owner {
+                None => {
+                    t.owner = Some(me);
+                    t.depth = 1;
+                    return Some(TurnGuard(self));
+                }
+                Some(o) if o == me => {
+                    if t.depth >= MAX_DEPTH {
+                        return None;
+                    }
+                    t.depth += 1;
+                    return Some(TurnGuard(self));
+                }
+                Some(_) => {
+                    let left = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+                    if left.is_zero() {
+                        return None;
+                    }
+                    t = self.turn_cv.wait_timeout(t, left).unwrap_or_else(PoisonError::into_inner).0;
+                }
+            }
+        }
+    }
+
     fn take_turn(&self) -> Result<TurnGuard<'_>, String> {
         let me = std::thread::current().id();
         // Bounded, so a thread that can't get the helper (its holder waiting for work that a
@@ -511,6 +543,106 @@ impl Helper {
         Ok(c)
     }
 
+    fn flatten_hist(hist: Option<&[[u32; 256]; 5]>) -> Option<Vec<u32>> {
+        hist.map(|h| {
+            let mut v = Vec::with_capacity(5 * 256);
+            for ch in h {
+                v.extend_from_slice(ch);
+            }
+            v
+        })
+    }
+
+    fn ui_draw(
+        &self,
+        effect: &str,
+        param_id: &str,
+        params: &PluginParams,
+        time: f64,
+        size: [f32; 2],
+        state: &str,
+        histogram: Option<&[[u32; 256]; 5]>,
+    ) -> Result<Vec<UiDrawOp>, String> {
+        let Some(_turn) = self.try_take_turn(Duration::from_millis(8)) else {
+            return Err("busy".into());
+        };
+        let req = Request::UiDraw {
+            effect: effect.to_string(),
+            param_id: param_id.to_string(),
+            time,
+            size,
+            state: state.to_string(),
+            flat: params.flat.to_vec(),
+            texts: params.texts.to_vec(),
+            histogram: Self::flatten_hist(histogram),
+        };
+        match self.with_conn(|c| c.call(&req, UI_TIMEOUT)) {
+            Ok(Reply::UiDraw { ops }) => Ok(ops),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected reply to ui_draw: {other:?}")),
+            Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
+        }
+    }
+
+    fn ui_pixels(
+        &self,
+        effect: &str,
+        param_id: &str,
+        params: &PluginParams,
+        time: f64,
+        width: u32,
+        height: u32,
+        state: &str,
+        histogram: Option<&[[u32; 256]; 5]>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(_turn) = self.try_take_turn(Duration::from_millis(8)) else {
+            return Err("busy".into());
+        };
+        let req = Request::UiPixels {
+            effect: effect.to_string(),
+            param_id: param_id.to_string(),
+            time,
+            width,
+            height,
+            state: state.to_string(),
+            flat: params.flat.to_vec(),
+            texts: params.texts.to_vec(),
+            histogram: Self::flatten_hist(histogram),
+        };
+        match self.with_conn(|c| c.call(&req, UI_TIMEOUT)) {
+            Ok(Reply::UiPixels { rgba: Some(encoded) }) => {
+                let bytes = b64_decode(&encoded)?;
+                let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+                if bytes.len() == expected { Ok(Some(bytes)) } else { Ok(None) }
+            }
+            Ok(Reply::UiPixels { rgba: None }) => Ok(None),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected reply to ui_pixels: {other:?}")),
+            Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
+        }
+    }
+
+    fn ui_event(&self, effect: &str, param_id: &str, params: &PluginParams, time: f64, state: &str, event: &UiEvent) -> Result<UiEventResponse, String> {
+        let Some(_turn) = self.try_take_turn(Duration::from_millis(250)) else {
+            return Err("busy".into());
+        };
+        let req = Request::UiEvent {
+            effect: effect.to_string(),
+            param_id: param_id.to_string(),
+            time,
+            state: state.to_string(),
+            event: event.clone(),
+            flat: params.flat.to_vec(),
+            texts: params.texts.to_vec(),
+        };
+        match self.with_conn(|c| c.call(&req, UI_TIMEOUT)) {
+            Ok(Reply::UiEvent { response }) => Ok(response),
+            Ok(Reply::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected reply to ui_event: {other:?}")),
+            Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),
+        }
+    }
+
     fn padding(&self, effect: &str, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance: u64) -> Result<u32, String> {
         let _turn = self.take_turn()?;
         let req = Request::Padding { effect: effect.to_string(), instance, time, scale, layer_size, flat: params.flat.to_vec(), texts: params.texts.to_vec() };
@@ -619,11 +751,13 @@ pub struct HelperEffect {
     helper: Arc<Helper>,
     manifest: PluginManifest,
     padding: bool,
+    custom_ui: bool,
 }
 
 impl HelperEffect {
     pub fn new(helper: Arc<Helper>, remote: RemoteEffect) -> HelperEffect {
-        HelperEffect { helper, manifest: remote.manifest, padding: remote.padding }
+        let has_ui = remote.custom_ui || remote.manifest.params.iter().any(|p| matches!(p.kind, PluginParamKind::CustomUi { .. }));
+        HelperEffect { helper, manifest: remote.manifest, padding: remote.padding, custom_ui: has_ui }
     }
 }
 
@@ -691,5 +825,43 @@ impl EffectPlugin for HelperEffect {
                 Err(format!("{}: the effect helper failed: {e}", self.manifest.name))
             }
         }
+    }
+
+    fn ui_draw(
+        &self,
+        param_id: &str,
+        params: &PluginParams,
+        time: f64,
+        size: [f32; 2],
+        state: &str,
+        histogram: Option<&[[u32; 256]; 5]>,
+    ) -> Result<Vec<UiDrawOp>, String> {
+        if !self.custom_ui || blocklist::is_blocked(&self.manifest.id) {
+            return Ok(Vec::new());
+        }
+        self.helper.ui_draw(&self.manifest.id, param_id, params, time, size, state, histogram)
+    }
+
+    fn ui_pixels(
+        &self,
+        param_id: &str,
+        params: &PluginParams,
+        time: f64,
+        width: u32,
+        height: u32,
+        state: &str,
+        histogram: Option<&[[u32; 256]; 5]>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if !self.custom_ui || blocklist::is_blocked(&self.manifest.id) {
+            return Ok(None);
+        }
+        self.helper.ui_pixels(&self.manifest.id, param_id, params, time, width, height, state, histogram)
+    }
+
+    fn ui_event(&self, param_id: &str, params: &PluginParams, time: f64, state: &str, event: &UiEvent) -> Result<UiEventResponse, String> {
+        if !self.custom_ui || blocklist::is_blocked(&self.manifest.id) {
+            return Ok(UiEventResponse::default());
+        }
+        self.helper.ui_event(&self.manifest.id, param_id, params, time, state, event)
     }
 }

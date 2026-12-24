@@ -12,6 +12,7 @@ pub mod dialogs_3d;
 pub(crate) mod drag_preview;
 pub mod edit_workspaces;
 pub mod effect_controls;
+pub mod effect_manager;
 pub mod effects_presets;
 pub mod essential;
 pub mod expr_bar;
@@ -290,6 +291,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rec
         PanelKind::Project => project::show(app, ui, rect),
         PanelKind::EffectControls => effect_controls::show(app, ui, rect),
         PanelKind::EffectsPresets => effects_presets::show(app, ui, rect),
+        PanelKind::EffectManager => effect_manager::show(app, ui, rect),
         PanelKind::Info => info::show(app, ui, rect),
         PanelKind::Preview => misc::preview(app, ui, rect),
         PanelKind::Character => text_panels::character(app, ui, rect),

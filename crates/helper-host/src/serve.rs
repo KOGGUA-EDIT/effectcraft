@@ -13,10 +13,10 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginParams};
+use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginParamKind, PluginParams};
 
 use crate::frames::Exchange;
-use crate::protocol::{ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, reply_line};
+use crate::protocol::{ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, b64_encode, reply_line};
 
 /// How deep nested renders may go.
 const MAX_DEPTH: u32 = 16;
@@ -104,7 +104,8 @@ impl Server<'_> {
         let mut effects = vec![];
         for e in list {
             let manifest = e.manifest().clone();
-            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), manifest: manifest.clone() });
+            let custom_ui = manifest.params.iter().any(|p| matches!(p.kind, PluginParamKind::CustomUi { .. }));
+            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), custom_ui, manifest: manifest.clone() });
             self.effects.insert(manifest.id, e);
         }
         self.send(&Reply::Effects { effects, errors })
@@ -147,6 +148,38 @@ impl Server<'_> {
             Request::Destroy { instance } => {
                 self.provider.destroy(instance);
                 Ok(())
+            }
+            Request::UiDraw { effect, param_id, time, size, state, flat, texts, histogram } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let params = PluginParams { manifest: e.manifest(), flat: &flat, texts: &texts };
+                let hist = unflatten_hist(histogram.as_deref());
+                match e.ui_draw(&param_id, &params, time, size, &state, hist.as_ref()) {
+                    Ok(ops) => self.send(&Reply::UiDraw { ops }),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
+            }
+            Request::UiPixels { effect, param_id, time, width, height, state, flat, texts, histogram } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let params = PluginParams { manifest: e.manifest(), flat: &flat, texts: &texts };
+                let hist = unflatten_hist(histogram.as_deref());
+                match e.ui_pixels(&param_id, &params, time, width, height, &state, hist.as_ref()) {
+                    Ok(rgba) => self.send(&Reply::UiPixels { rgba: rgba.map(|b| b64_encode(&b)) }),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
+            }
+            Request::UiEvent { effect, param_id, time, state, event, flat, texts } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let params = PluginParams { manifest: e.manifest(), flat: &flat, texts: &texts };
+                match e.ui_event(&param_id, &params, time, &state, &event) {
+                    Ok(response) => self.send(&Reply::UiEvent { response }),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
             }
             Request::Ping => self.send(&Reply::Pong),
             Request::Image { .. } | Request::Params { .. } => self.send(&Reply::Error { message: "no callback is waiting for an answer".into() }),
@@ -207,6 +240,20 @@ impl Server<'_> {
 }
 
 /// The [`PluginHost`] a helper's plug-in renders with: questions go back to EffectCraft.
+fn unflatten_hist(flat: Option<&[u32]>) -> Option<[[u32; 256]; 5]> {
+    let s = flat?;
+    if s.len() != 5 * 256 {
+        return None;
+    }
+    let mut out = [[0u32; 256]; 5];
+    for (i, ch) in out.iter_mut().enumerate() {
+        if let Some(src) = s.get(i * 256..(i + 1) * 256) {
+            ch.copy_from_slice(src);
+        }
+    }
+    Some(out)
+}
+
 struct Callbacks<'a, 'p> {
     server: RefCell<&'a mut Server<'p>>,
     req: &'a RenderRequest,

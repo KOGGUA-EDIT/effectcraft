@@ -54,8 +54,20 @@ pub enum ParamUi {
         #[serde(default)]
         rgb: bool,
     },
+    /// A plug-in-drawn interactive canvas below its row in Effect Controls (color wheels, curves,
+    /// particle editors, etc.). The property stores the plug-in's serialized UI state string.
+    CustomUi {
+        #[serde(default = "default_custom_ui_height")]
+        height: f32,
+        #[serde(default)]
+        expanded: bool,
+    },
     /// Not shown in Effect Controls / the timeline (internal data).
     Hidden,
+}
+
+fn default_custom_ui_height() -> f32 {
+    160.0
 }
 
 /// Expression attached to a property.

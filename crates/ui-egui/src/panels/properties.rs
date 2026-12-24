@@ -173,7 +173,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             widgets::open_popup(ui, ppop);
         }
         let presets = effectcraft_engine::text_presets();
-        let names: Vec<String> = presets.iter().map(|(_, n)| n.clone()).collect();
+        let names: Vec<String> = presets.iter().map(|(_, n)| crate::i18n::command_label("layer.applyTextPreset", n).to_string()).collect();
         if let Some(i) = widgets::popup_menu(ui, ppop, pr.left_bottom(), &names, None) {
             actions.push(("layer.applyTextPreset".into(), json!({"layer": layer.id.0, "preset": presets[i].0})));
         }
@@ -333,7 +333,8 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             if linkable {
                 // Constrain Proportions toggle, left of the values.
                 let lr = Rect::from_center_size(pos2(x - 12.0, cy), vec2(12.0, 12.0));
-                let resp = ui.interact(lr, egui::Id::unique(("props-link", uid)), Sense::click()).on_hover_text(icons::link_tooltip("Constrain Proportions", linked));
+                let resp =
+                    ui.interact(lr, egui::Id::unique(("props-link", uid)), Sense::click()).on_hover_text(icons::link_tooltip("Constrain Proportions", linked));
                 icons::paint(p, lr, icons::link_icon(linked), if linked { t.accent } else { t.text_faint });
                 app.auto.add(&format!("{base}.constrain"), lr, "Constrain Proportions");
                 if resp.clicked() && !app.ui.timeline.unlinked.remove(&uid) {

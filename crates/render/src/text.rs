@@ -14,7 +14,7 @@ use effectcraft_path::{BezPath, FillRule, StrokeStyle};
 use effectcraft_project::{Layer, PropGroup};
 use effectcraft_raster::{Image, Mask};
 use effectcraft_text::path_text::{self, PathMeasure};
-use effectcraft_text::selectors::{self, BasedOn, Mode, Range, Shape, Wiggly};
+use effectcraft_text::selectors::{self, BasedOn, CurveParams, Mode, Range, Shape, Wiggly};
 use effectcraft_text::{CharGlyph, TextLayout, char_glyph_style, layout_doc};
 
 use crate::eval::EvalCtx;
@@ -169,6 +169,8 @@ fn range_params(ctx: &EvalCtx, layer: &Layer, sel: &PropGroup, n: usize) -> Rang
         offset: ctx.f(layer, sel, "offset", 0.0).clamp(-div, div) / div,
         amount: af("amount", 100.0) / 100.0,
         shape: Shape::from_index(adv.map(|a| ctx.e(layer, a, "shape")).unwrap_or(0)),
+        reverse: adv.is_some_and(|a| ctx.b(layer, a, "reverseShape")),
+        curve: CurveParams { freq: af("curveFreq", 2.0), strength: af("curveStrength", 100.0) / 100.0, decay: af("curveDecay", 5.0) },
         smoothness: af("smoothness", 100.0) / 100.0,
         ease_high: af("easeHigh", 0.0) / 100.0,
         ease_low: af("easeLow", 0.0) / 100.0,

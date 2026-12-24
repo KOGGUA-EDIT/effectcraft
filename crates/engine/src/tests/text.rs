@@ -310,6 +310,9 @@ fn cached_text_presets_keep_the_catalog_and_application_independent() {
         ("blurIn", "Blur In"),
         ("jitter", "Jitter"),
         ("dropInLines", "Drop In Lines"),
+        ("bounceDrop", "Bounce Drop"),
+        ("elasticPop", "Elastic Pop"),
+        ("waveRipple", "Wave Ripple"),
     ];
     let (mut s, layer) = session();
     let catalog = s.execute("text.presets", json!({})).unwrap();

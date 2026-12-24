@@ -24,6 +24,7 @@ pub enum PanelKind {
     Audio,
     Preview,
     EffectsPresets,
+    EffectManager,
     Properties,
     Character,
     Paragraph,
@@ -58,7 +59,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 34] = [
+    pub const ALL: [PanelKind; 35] = [
         PanelKind::Project,
         PanelKind::EffectControls,
         PanelKind::Composition,
@@ -68,6 +69,7 @@ impl PanelKind {
         PanelKind::Audio,
         PanelKind::Preview,
         PanelKind::EffectsPresets,
+        PanelKind::EffectManager,
         PanelKind::Properties,
         PanelKind::Character,
         PanelKind::Paragraph,
@@ -105,6 +107,7 @@ impl PanelKind {
             PanelKind::Audio => "Audio",
             PanelKind::Preview => "Preview",
             PanelKind::EffectsPresets => "Effects & Presets",
+            PanelKind::EffectManager => "Effect Manager",
             PanelKind::Properties => "Properties",
             PanelKind::Character => "Character",
             PanelKind::Paragraph => "Paragraph",
@@ -362,6 +365,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                         &[Info, Preview, Audio, Align, Character, Paragraph, LumetriScopes],
                         &[
                             EffectsPresets,
+                            EffectManager,
                             Properties,
                             Tracker,
                             Wiggler,

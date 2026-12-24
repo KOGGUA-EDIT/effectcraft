@@ -195,6 +195,7 @@ pub fn pages() -> Vec<Page> {
                 s("appearance.darkTheme", "Dark Theme", Kind::Choice(DARK_THEMES), true),
                 s("appearance.brightness", "Brightness", Kind::Slider(-1.0, 1.0), true),
                 s("appearance.uiScale", "UI Scale", Kind::Int(75, 200, "%"), true),
+                s("appearance.panelGradients", "Panel Gradients", B, true),
                 s("appearance.quickApplyAtPointer", "Open Quick Apply Near the Pointer", B, true),
                 Section("Labels and Colors"),
                 s("appearance.useLabelColorForHandles", "Use Label Color for Layer Handles and Paths", B, true),
@@ -303,6 +304,8 @@ pub fn pages() -> Vec<Page> {
                 Section("Audio Output Mapping"),
                 s("audio.outputLeft", "Left", Kind::Int(1, 64, "channel"), true),
                 s("audio.outputRight", "Right", Kind::Int(1, 64, "channel"), true),
+                Section("Audio Preview"),
+                s("audio.playRootCompAudio", "Always Play Root Composition Audio", B, true),
             ],
         },
         Page {

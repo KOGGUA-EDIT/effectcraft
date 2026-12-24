@@ -1120,6 +1120,24 @@ fn prop_visible(p: &Property, layer: &Layer) -> bool {
     if matches!(p.ui, ParamUi::Hidden) {
         return false;
     }
+    if matches!(p.match_id.as_str(), "curveFreq" | "curveStrength" | "curveDecay")
+        && let Some(adv) = layer.props.parent_of(p.uid).filter(|g| g.match_id == "advanced")
+        && layer.props.parent_of(adv.uid).is_some_and(|s| s.match_id == "rangeSelector")
+        && !p.is_animated()
+        && !p.has_expression()
+    {
+        use effectcraft_engine::text::selectors::Shape;
+        let shape = Shape::from_index(adv.get("shape").map_or(0, |q| q.value.as_enum()));
+        let shown = match p.match_id.as_str() {
+            "curveFreq" => matches!(shape, Shape::Bounce | Shape::Elastic | Shape::Wave),
+            "curveStrength" => matches!(shape, Shape::Bounce | Shape::Elastic | Shape::Back | Shape::Expo | Shape::Sine | Shape::Sharp | Shape::Wave),
+            "curveDecay" => matches!(shape, Shape::Bounce | Shape::Elastic),
+            _ => true,
+        };
+        if !shown {
+            return false;
+        }
+    }
     // Path Options show only the Path popup until a mask path is chosen.
     if let Some(po) = layer.props.group("text/pathOptions")
         && p.match_id != "path"
@@ -3078,7 +3096,7 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
     let search_x = if compact { rect.min.x + 12.0 } else { tc_rect.max.x + 14.0 };
     let mut bx = rect.min.x + left_w - if compact { 10.0 } else { 30.0 };
     let min_search_width = if compact { 50.0 } else { 0.0 };
-    let search_width = (bx - 174.0 - search_x).clamp(min_search_width, 220.0).min((bx - search_x).max(0.0));
+    let search_width = (bx - 202.0 - search_x).clamp(min_search_width, 220.0).min((bx - search_x).max(0.0));
     if search_width >= 34.0 {
         let sr = Rect::from_min_size(pos2(search_x, controls_y + 1.0), vec2(search_width, 22.0));
         let mut search = app.ui.timeline.search.clone();
@@ -3093,6 +3111,12 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
         (Icon::Shy, comp.hide_shy, "hideShy", "Hides all layers for which the Shy switch is set"),
         (Icon::Draft3D, comp.draft_3d, "draft3d", "Draft 3D"),
         (Icon::Flowchart, false, "flowchart", "Composition Mini-Flowchart"),
+        (
+            Icon::Speaker,
+            app.session.prefs.audio.play_root_comp_audio,
+            "rootAudio",
+            "Always play the root composition's audio mix when previewing or scrubbing inside a precomp",
+        ),
     ] {
         let r = Rect::from_min_size(pos2(bx - 24.0, controls_y), vec2(24.0, 24.0));
         if r.min.x < search_x + search_width + 6.0 {
@@ -3104,6 +3128,9 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
             match id {
                 "graph" => app.ui.timeline.graph_editor = !app.ui.timeline.graph_editor,
                 "flowchart" => app.show_panel(crate::dock::PanelKind::Flowchart),
+                "rootAudio" => {
+                    let _ = app.session.execute("prefs.set", json!({"key": "audio.playRootCompAudio", "value": !on}));
+                }
                 _ => {
                     let _ = app.session.execute("comp.setSwitch", json!({"switch": id}));
                 }
@@ -3364,12 +3391,10 @@ fn ruler_scrub(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     let bin = g.bin;
     let comp = g.comp.clone();
     // Scrub in the ruler: the current time jumps to the pointer as soon as the button goes down
-    // (After Effects), then follows it.
-    let rresp = ui.interact(
-        Rect::from_min_max(pos2(graph_x0, ruler.min.y + 12.0), pos2(bin.min.x, ruler.max.y)),
-        egui::Id::unique("tl-ruler"),
-        Sense::click_and_drag(),
-    );
+    // (After Effects), then follows it. Extend up to the bottom of the time navigator handles
+    // (`top + 17.0`) so clicking/scrubbing above the tick labels doesn't hit a dead zone.
+    let scrub_top = (g.top + 17.0).min(ruler.min.y + 12.0);
+    let rresp = ui.interact(Rect::from_min_max(pos2(graph_x0, scrub_top), pos2(bin.min.x, ruler.max.y)), egui::Id::unique("tl-ruler"), Sense::click_and_drag());
     if ((rresp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || rresp.clicked())
         && let Some(pt) = rresp.interact_pointer_pos()
     {
@@ -4952,8 +4977,12 @@ fn waveform_row(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) {
 
 /// The name a property row draws: the interface language's row for a built-in property, the
 /// stored name for an Essential Properties control, which the user named (#4421).
-fn shown_name(prop: &Property) -> &str {
-    if effectcraft_engine::project::essential::control_of(&prop.match_id).is_some() { &prop.name } else { tr(&prop.name) }
+fn shown_name(prop: &Property) -> std::borrow::Cow<'_, str> {
+    if effectcraft_engine::project::essential::control_of(&prop.match_id).is_some() {
+        return std::borrow::Cow::Borrowed(&prop.name);
+    }
+    let s = tr(&prop.name);
+    if s != prop.name { std::borrow::Cow::Borrowed(s) } else { crate::i18n::effect_params::label(None, &prop.name) }
 }
 
 /// The expression row's outline side: enable, pick whip and syntax warning.
@@ -4984,7 +5013,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     );
     let indent = cw.name + 6.0 + 14.0 * row.depth as f32;
     lp.text(pos2(indent + 12.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Expression:"), Tokens::ui(11.5), t.text_dim);
-    lp.text(pos2(indent + 82.0, cy), Align2::LEFT_CENTER, shown_name(prop), Tokens::ui(11.5), t.text);
+    lp.text(pos2(indent + 82.0, cy), Align2::LEFT_CENTER, shown_name(prop).as_ref(), Tokens::ui(11.5), t.text);
     // "=" enable switch and the property pick whip (AE's expression controls).
     let en_r = Rect::from_center_size(pos2(cw.value_x + 10.0, cy), vec2(16.0, 16.0));
     let en = ui.interact(en_r, egui::Id::unique(("expr-en", uid)), Sense::click()).on_hover_text(crate::i18n::tr("Enable Expression"));
@@ -5294,17 +5323,17 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     // 3D layers show Rotation as "Z Rotation" next to X/Y Rotation.
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
-    let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
+    let shown = if base == prop.name { shown_name(prop) } else { std::borrow::Cow::Borrowed(tr(&base)) };
     // The name ends 6 points before its value starts.
     let name_end = prop_value_x(cw, indent) - PROPERTY_NAME_VALUE_GAP;
     let name_right = navigator.map_or(name_end, |rect| name_end.min(rect.min.x - PROPERTY_VALUE_GAP)).max(name_x);
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
     let name_painter = lp.with_clip_rect(name_rect);
-    let (pname, cut) = fit_prop_name(&name_painter, shown, if prop.has_expression() { "  =" } else { "" }, name_right - name_x);
+    let (pname, cut) = fit_prop_name(&name_painter, &shown, if prop.has_expression() { "  =" } else { "" }, name_right - name_x);
     name_painter.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
     let mut name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
     if cut {
-        name_resp = name_resp.on_hover_text(shown);
+        name_resp = name_resp.on_hover_text(shown.as_ref());
     }
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
@@ -5389,11 +5418,15 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     }
 
     let mut width = None;
+    let time_display = app.session.project.settings.time_display;
+    let comp_rate = ectx.comp.frame_rate;
     for control in controls.into_iter().flatten() {
         let next_x = control.max.x + PROPERTY_VALUE_GAP;
         if vx < next_x {
             // The width with the typing field: a click that opens it must not move the editor.
-            let width = *width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression()), Some(true)));
+            let width = *width.get_or_insert_with(|| {
+                property_value_width(ui, layer, prop, &value, comp_rate, time_display, &g.tl.t.for_value(prop.has_expression()), Some(true))
+            });
             if vx + width > control.min.x {
                 vx = next_x;
             }
@@ -5407,7 +5440,10 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         room = (right - g.tl.outline_end).max(0.0);
         // Typed into, an editor moved past a control scrolls the outline until it is in view.
         let t = g.tl.t.for_value(prop.has_expression());
-        let (now, rest) = (property_value_width(ui, layer, prop, &value, &t, None), property_value_width(ui, layer, prop, &value, &t, Some(false)));
+        let (now, rest) = (
+            property_value_width(ui, layer, prop, &value, comp_rate, time_display, &t, None),
+            property_value_width(ui, layer, prop, &value, comp_rate, time_display, &t, Some(false)),
+        );
         let out = vx + now + PROPERTY_VALUE_GAP - (g.tl.graph_x0 - 1.0);
         if now > rest && out > 0.0 {
             app.ui.timeline.outline_scroll += out;
@@ -7205,7 +7241,16 @@ impl<'a> ValueEdit<'a> {
 /// `typing` forces the field to be taken as typed into (`Some(true)`; for a vector one component
 /// at most) or at rest (`Some(false)`);
 /// `None` follows what the user is doing.
-fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &Value, t: &Tokens, typing: Option<bool>) -> f32 {
+fn property_value_width(
+    ui: &egui::Ui,
+    layer: &Layer,
+    prop: &Property,
+    value: &Value,
+    comp_rate: effectcraft_engine::time::FrameRate,
+    time_display: effectcraft_engine::project::TimeDisplayStyle,
+    t: &Tokens,
+    typing: Option<bool>,
+) -> f32 {
     let scalar = egui::Id::unique(("v", prop.uid, 0));
     let number = |id, value, decimals, suffix| widgets::hot_number_width(ui, id, value, decimals, suffix, t.hot_text, typing);
     let text_width = |text| ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text).size().x;
@@ -7215,6 +7260,10 @@ fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &V
             let id = scalar.with("rev");
             let revolutions = widgets::hot_number_width(ui, id, revolutions as f64, 0, "x", t.hot_text, typing);
             revolutions + if degrees < 0.0 { 0.0 } else { text_width("+".into()) } + number(scalar, degrees, 1, "°") - 4.0
+        }
+        Value::Scalar(value) if is_time_remap(layer, prop) => {
+            let display = format_time_remap(*value, comp_rate, time_display);
+            widgets::hot_text_width(ui, scalar, &display, t.hot_text, typing)
         }
         Value::Scalar(value) => {
             let decimals = match &prop.ui {
@@ -7247,6 +7296,107 @@ fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &V
         Value::Gradient(_) => text_width(tr("Edit Gradient…").to_owned()) + 2.0,
         Value::Str(s) => text_width(s.chars().take(30).collect()),
         Value::Text(_) => 0.0,
+    }
+}
+
+/// True when `prop` is the layer's top-level Time Remap property (#3071).
+fn is_time_remap(layer: &Layer, prop: &Property) -> bool {
+    layer.props.get("timeRemap").is_some_and(|p| p.uid == prop.uid)
+}
+
+/// Format source seconds in the project's Time Display Style without comp Start Timecode or
+/// Start Numbering Frames At offsets, matching After Effects Time Remap (#3071).
+fn format_time_remap(secs: f64, rate: effectcraft_engine::time::FrameRate, style: effectcraft_engine::project::TimeDisplayStyle) -> String {
+    use effectcraft_engine::project::TimeDisplayStyle;
+    let n = rate.frame_at(Tick::from_seconds_f64(secs));
+    match style {
+        TimeDisplayStyle::Frames => format!("{n:05}"),
+        TimeDisplayStyle::Feet35 | TimeDisplayStyle::Feet16 => effectcraft_engine::time::format_feet_frames(n, style.frames_per_foot().unwrap_or(16)),
+        TimeDisplayStyle::Timecode => effectcraft_engine::time::format_timecode_ae(n, rate, false),
+    }
+}
+
+/// Parse typed Time Remap text (timecode `0:35:54:15`, `-0:00:00:12`, `+15`, explicit frame
+/// suffix `45f`/`-12.5f`/`+15f`, frames, feet+frames, or `*`/`/` arithmetic) into source seconds.
+fn parse_time_remap(
+    text: &str,
+    current_secs: f64,
+    rate: effectcraft_engine::time::FrameRate,
+    style: effectcraft_engine::project::TimeDisplayStyle,
+) -> Option<(f64, Option<crate::num_math::Step>)> {
+    use effectcraft_engine::project::TimeDisplayStyle;
+    use effectcraft_engine::time::{parse_feet_frames, parse_timecode_relative};
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let fps = {
+        let f = rate.as_f64();
+        if f.is_finite() && f > 0.0 { f } else { 30.0 }
+    };
+    let current_frame = rate.frame_at(Tick::from_seconds_f64(current_secs));
+
+    // Explicit `f` suffix always edits exact (possibly fractional) frames in any display style.
+    if let Some(body) = s.strip_suffix(['f', 'F']) {
+        let typed = crate::num_math::read(body.trim(), true)?;
+        return match typed {
+            crate::num_math::Typed::Value(frames) => frames.is_finite().then_some((frames / fps, None)),
+            crate::num_math::Typed::Step(step) => {
+                let target = step.apply(current_secs * fps)?;
+                let mapped = match step {
+                    crate::num_math::Step::Add(frames) => crate::num_math::Step::Add(frames / fps),
+                    other => other,
+                };
+                target.is_finite().then_some((target / fps, Some(mapped)))
+            }
+        };
+    }
+
+    // Multiplicative / division shortcuts (`*2`, `/2`) apply cleanly in every display mode.
+    if s.starts_with(['*', '/']) {
+        let crate::num_math::Typed::Step(step) = crate::num_math::read(s, true)? else { return None };
+        let target = step.apply(current_secs)?;
+        return target.is_finite().then_some((target, Some(step)));
+    }
+
+    match style {
+        TimeDisplayStyle::Frames => {
+            let typed = crate::num_math::read(s, true)?;
+            match typed {
+                crate::num_math::Typed::Value(frames) => frames.is_finite().then_some((frames / fps, None)),
+                crate::num_math::Typed::Step(step) => {
+                    let target = step.apply(current_secs * fps)?;
+                    let mapped = match step {
+                        crate::num_math::Step::Add(frames) => crate::num_math::Step::Add(frames / fps),
+                        other => other,
+                    };
+                    target.is_finite().then_some((target / fps, Some(mapped)))
+                }
+            }
+        }
+        TimeDisplayStyle::Feet35 | TimeDisplayStyle::Feet16 => {
+            let pf = style.frames_per_foot().unwrap_or(16);
+            let frame = parse_feet_frames(s, pf, current_frame).ok()?;
+            let secs = frame as f64 / fps;
+            let step = s.starts_with(['+', '-']).then_some(crate::num_math::Step::Add((frame - current_frame) as f64 / fps));
+            secs.is_finite().then_some((secs, step))
+        }
+        TimeDisplayStyle::Timecode => {
+            let drop_frame = rate.supports_drop_frame() && s.contains(';');
+            if let Some(body) = s.strip_prefix('-').map(str::trim_start)
+                && body.contains([':', ';', ','])
+                && !body.starts_with(['+', '-'])
+            {
+                let frame = parse_timecode_relative(body, rate, drop_frame, 0).ok()?;
+                let secs = -(frame as f64) / fps;
+                return secs.is_finite().then_some((secs, None));
+            }
+            let relative = s.starts_with(['+', '-']);
+            let frame = parse_timecode_relative(s, rate, drop_frame, if relative { current_frame } else { 0 }).ok()?;
+            let secs = frame as f64 / fps;
+            let step = relative.then_some(crate::num_math::Step::Add((frame - current_frame) as f64 / fps));
+            secs.is_finite().then_some((secs, step))
+        }
     }
 }
 
@@ -7306,6 +7456,24 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), *v, 1, &vt);
         app.auto.add(&format!("timeline.prop.{uid}.value"), dr, &prop.name);
         app.auto.add(&format!("timeline.prop.{uid}.revolutions"), rr, &prop.name);
+        if let Some(nv) = nv {
+            ve.set(actions, json!(nv));
+            widgets::mark_step(actions.last_mut(), step);
+        }
+    } else if is_time_remap(layer, prop) {
+        // Time Remap stores source seconds. Display and edit it in the project's Time Display Style
+        // (timecode `0:35:54:15` by default, or frames / feet+frames), matching After Effects (#3071).
+        let rate = app.session.active_comp().map(|c| c.frame_rate).unwrap_or(effectcraft_engine::time::FrameRate::new(30, 1));
+        let fps = {
+            let f = rate.as_f64();
+            if f.is_finite() && f > 0.0 { f } else { 30.0 }
+        };
+        let style = app.session.project.settings.time_display;
+        let display = format_time_remap(*v, rate, style);
+        let (r, nv, _, step) = widgets::hot_time_at(ui, pos2(x, y), value_id(uid, 0), *v, &display, 0.25, 1.0 / fps, (min, max), &vt, |text| {
+            parse_time_remap(text, *v, rate, style)
+        });
+        app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
         if let Some(nv) = nv {
             ve.set(actions, json!(nv));
             widgets::mark_step(actions.last_mut(), step);
@@ -7480,6 +7648,12 @@ fn enum_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
         None => layer.popup_options(prop),
     };
     if let Some(options) = options {
+        if crypto.is_none()
+            && let Some(adv) = range_shape_advanced(layer, prop)
+        {
+            range_shape_editor(app, ui, ve, actions, *i, &options, adv);
+            return;
+        }
         let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));
         let label = match &crypto {
             Some((_, shown)) => shown.clone().unwrap_or_default(),
@@ -7498,6 +7672,215 @@ fn enum_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
     } else {
         p.text(pos2(x, at.y), Align2::LEFT_CENTER, fmt_num(*i as f64, 0), Tokens::ui(12.0), t.for_value(prop.has_expression()).hot_text);
     }
+}
+
+/// Parent `advanced` group when `prop` is a Text Range Selector's `shape`.
+fn range_shape_advanced<'a>(layer: &'a Layer, prop: &Property) -> Option<&'a PropGroup> {
+    if prop.match_id != "shape" {
+        return None;
+    }
+    let adv = layer.props.parent_of(prop.uid)?;
+    if adv.match_id != "advanced" {
+        return None;
+    }
+    layer.props.parent_of(adv.uid).filter(|s| s.match_id == "rangeSelector")?;
+    Some(adv)
+}
+
+/// Range Selector `Shape` dropdown with inline curve preview, popup previews, and Reverse toggle.
+fn range_shape_editor(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    ve: &ValueEdit<'_>,
+    actions: &mut Vec<(String, serde_json::Value)>,
+    cur_idx: u32,
+    options: &[String],
+    adv: &PropGroup,
+) {
+    use effectcraft_engine::text::selectors::{CurveParams, Shape};
+
+    let (layer, prop, at, uid) = (ve.layer, ve.prop, ve.at, ve.uid);
+    let t = app.tokens;
+    let x = at.x;
+    let reverse_prop = adv.get("reverseShape");
+    let reversed = reverse_prop.is_some_and(|rp| rp.value.as_bool());
+    let lt = layer.layer_time(ve.time);
+    let ease_high = adv.get("easeHigh").map_or(0.0, |p| p.value_at(lt).as_f64() / 100.0);
+    let ease_low = adv.get("easeLow").map_or(0.0, |p| p.value_at(lt).as_f64() / 100.0);
+    let live_curve = CurveParams {
+        freq: adv.get("curveFreq").map_or(2.0, |p| p.value_at(lt).as_f64()),
+        strength: adv.get("curveStrength").map_or(100.0, |p| p.value_at(lt).as_f64()) / 100.0,
+        decay: adv.get("curveDecay").map_or(5.0, |p| p.value_at(lt).as_f64()),
+    };
+
+    let dd_w = if reverse_prop.is_some() { PROPERTY_POPUP_W - 22.0 } else { PROPERTY_POPUP_W };
+    let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(dd_w, 18.0));
+    let label = options.get(cur_idx as usize).map(String::as_str).unwrap_or_default();
+    let resp = ui.interact(r, egui::Id::unique(("en", uid)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), label));
+    ui.painter().rect_filled(r, 3.0, if resp.hovered() { t.hover } else { t.field_bg });
+    ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    let curve_rect = Rect::from_min_size(pos2(r.min.x + 5.0, r.center().y - 6.0), vec2(26.0, 12.0));
+    paint_shape_curve(ui.painter(), curve_rect, Shape::from_index(cur_idx), reversed, live_curve, ease_high, ease_low, t.accent, t.text_dim);
+
+    let text_x = r.min.x + 35.0;
+    let room = (r.max.x - 16.0 - text_x).max(0.0);
+    let fits = |s: &str| ui.painter().layout_no_wrap(s.to_string(), Tokens::ui(11.5), t.text).size().x <= room;
+    let shown = if fits(label) {
+        label.to_string()
+    } else {
+        let chars: Vec<char> = label.chars().collect();
+        let mut n = chars.len();
+        loop {
+            n = n.saturating_sub(1);
+            let s: String = chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+            if n == 0 || fits(&s) {
+                break s;
+            }
+        }
+    };
+    ui.painter().text(pos2(text_x, r.center().y), Align2::LEFT_CENTER, shown, Tokens::ui(11.5), t.text);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 9.0, r.center().y), vec2(8.0, 8.0)), Icon::ChevronDown, t.text_dim);
+    crate::a11y::role(&resp, egui::accesskit::Role::ComboBox);
+    crate::a11y::value(&resp, label);
+    widgets::focus_outline(ui, &resp, &t);
+    let pop = egui::Id::unique(("epop", uid));
+    if resp.clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    if !label.is_empty() && !fits(label) {
+        resp.on_hover_text(label);
+    }
+    app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+
+    if let Some(rev_prop) = reverse_prop {
+        let rev_r = Rect::from_min_size(pos2(x + PROPERTY_POPUP_W - 18.0, at.y - 9.0), vec2(18.0, 18.0));
+        let rev_resp = ui.interact(rev_r, egui::Id::unique(("revshape", rev_prop.uid)), Sense::click());
+        let tip = crate::i18n::effect_params::label(None, "Reverse Shape");
+        rev_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), reversed, tip.as_ref()));
+        let fill = if reversed {
+            t.accent
+        } else if rev_resp.hovered() {
+            t.hover
+        } else {
+            t.field_bg
+        };
+        let border = if reversed { t.accent } else { t.field_border };
+        ui.painter().rect_filled(rev_r, 3.0, fill);
+        ui.painter().rect_stroke(rev_r, 3.0, Stroke::new(1.0, border), StrokeKind::Inside);
+        paint_flip_icon(ui.painter(), rev_r.shrink(3.5), if reversed { Color32::WHITE } else { t.icon });
+        widgets::focus_outline(ui, &rev_resp, &t);
+        if rev_resp.clicked() {
+            actions.push((
+                "prop.set".into(),
+                json!({"layer": layer.id.0, "prop": rev_prop.uid, "value": !reversed, "merge": null, "selected": true, "offset": false, "editAllSelected": false, "proportional": false}),
+            ));
+        }
+        rev_resp.on_hover_text(tip.as_ref());
+        app.auto.add(&format!("timeline.prop.{}.value", rev_prop.uid), rev_r, &rev_prop.name);
+    }
+
+    if widgets::popup_is_open(ui, pop)
+        && let Some(ni) = widgets::popup_list(ui, pop, r.left_bottom(), r, options.len(), 0, |ui| {
+            let font = Tokens::ui(12.0);
+            let max_text = options.iter().map(|o| ui.painter().layout_no_wrap(o.clone(), font.clone(), Color32::PLACEHOLDER).size().x).fold(0.0_f32, f32::max);
+            let frame = egui::Frame::popup(ui.style());
+            let room = ui.ctx().content_rect().width() - frame.total_margin().sum().x - ui.spacing().scroll.allocated_width();
+            let row_w = (max_text + 64.0).max(184.0).min(room.max(1.0));
+            ui.set_width(row_w);
+            let mut chosen = None;
+            for (idx, opt) in options.iter().enumerate() {
+                let selected = cur_idx as usize == idx;
+                let (row_r, row_resp) = ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
+                if selected {
+                    widgets::focus_when_opened(ui, pop, &row_resp);
+                }
+                row_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, opt));
+                if selected {
+                    ui.painter().rect_filled(row_r, 3.0, t.accent);
+                } else if row_resp.hovered() {
+                    ui.painter().rect_filled(row_r, 3.0, t.hover);
+                }
+                let plot = Rect::from_min_size(pos2(row_r.min.x + 8.0, row_r.center().y - 8.0), vec2(38.0, 16.0));
+                let plot_bg = if selected { Color32::from_white_alpha(28) } else { Color32::from_black_alpha(64) };
+                ui.painter().rect_filled(plot, 2.0, plot_bg);
+                paint_shape_curve(
+                    ui.painter(),
+                    plot.shrink2(vec2(2.0, 2.0)),
+                    Shape::from_index(idx as u32),
+                    reversed,
+                    if selected && live_curve.strength > 0.05 { live_curve } else { CurveParams::default() },
+                    0.0,
+                    0.0,
+                    if selected { Color32::WHITE } else { t.accent },
+                    if selected { Color32::WHITE } else { t.text_dim },
+                );
+                ui.painter().text(
+                    pos2(row_r.min.x + 54.0, row_r.center().y),
+                    Align2::LEFT_CENTER,
+                    opt,
+                    font.clone(),
+                    if selected { Color32::WHITE } else { t.text },
+                );
+                if row_resp.clicked() {
+                    chosen = Some(idx);
+                }
+            }
+            chosen
+        })
+    {
+        ve.set_step(actions, json!(ni));
+    }
+}
+
+/// Opposing horizontal arrows glyph for the Range Selector curve-reverse toggle.
+fn paint_flip_icon(p: &egui::Painter, rect: Rect, col: Color32) {
+    let s = Stroke::new(1.2, col);
+    let y_top = rect.min.y + rect.height() * 0.28;
+    let y_bot = rect.max.y - rect.height() * 0.28;
+    let ah = 2.6;
+    p.line_segment([pos2(rect.min.x, y_top), pos2(rect.max.x, y_top)], s);
+    p.line_segment([pos2(rect.max.x - ah, y_top - ah), pos2(rect.max.x, y_top)], s);
+    p.line_segment([pos2(rect.max.x - ah, y_top + ah), pos2(rect.max.x, y_top)], s);
+    p.line_segment([pos2(rect.min.x, y_bot), pos2(rect.max.x, y_bot)], s);
+    p.line_segment([pos2(rect.min.x + ah, y_bot - ah), pos2(rect.min.x, y_bot)], s);
+    p.line_segment([pos2(rect.min.x + ah, y_bot + ah), pos2(rect.min.x, y_bot)], s);
+}
+
+/// Render a miniature curve graph of a Range Selector `Shape` inside `rect`.
+#[allow(clippy::too_many_arguments)]
+fn paint_shape_curve(
+    p: &egui::Painter,
+    rect: Rect,
+    shape: effectcraft_engine::text::selectors::Shape,
+    reverse: bool,
+    params: effectcraft_engine::text::selectors::CurveParams,
+    ease_high: f64,
+    ease_low: f64,
+    stroke_col: Color32,
+    axis_col: Color32,
+) {
+    use effectcraft_engine::text::selectors::{Shape, ease, profile_value_with};
+
+    const SAMPLES: usize = 40;
+    let (vmin, vmax) = match shape {
+        Shape::Wave => (-1.08, 1.08),
+        Shape::Elastic | Shape::Back => (if params.strength > 1.25 { -1.08 } else { -0.58 }, 1.08),
+        _ => (-0.10, 1.10),
+    };
+    let map_y = |v: f64| rect.max.y - ((v - vmin) / (vmax - vmin)) as f32 * rect.height();
+    let cp = p.with_clip_rect(rect.expand(1.0));
+    let y0 = map_y(0.0);
+    cp.line_segment([pos2(rect.min.x, y0), pos2(rect.max.x, y0)], Stroke::new(0.75, axis_col.gamma_multiply(0.45)));
+    let pts: Vec<Pos2> = (0..=SAMPLES)
+        .map(|k| {
+            let t = k as f64 / SAMPLES as f64;
+            let f = -0.15 + 1.30 * t;
+            let v = ease(profile_value_with(shape, f, reverse, params), ease_high, ease_low);
+            pos2(rect.min.x + t as f32 * rect.width(), map_y(v))
+        })
+        .collect();
+    cp.add(egui::Shape::line(pts, Stroke::new(1.5, stroke_col)));
 }
 
 /// A layer reference picker.

@@ -259,6 +259,12 @@ fn prop_row(
         // A curve parameter (plug-in curves): toggle twirl and show Reset in the row; the inline
         // curve graph opens below when twirled open (or defaults open on first view).
         Value::Str(_) if matches!(prop.ui, ParamUi::Curve { .. }) => value_curve(app, ui, &cx, actions),
+        // A custom UI canvas parameter (plug-in color wheels, curves, particle editors).
+        Value::Str(_) if matches!(prop.ui, ParamUi::CustomUi { .. }) => {
+            if let ParamUi::CustomUi { expanded, .. } = prop.ui {
+                super::custom_ui::value_custom_ui(app, ui, cx.swr, cx.cy, cx.uid, &prop.name, expanded);
+            }
+        }
         Value::Gradient(_) => value_gradient(app, &cx, &value),
         _ => {}
     }
@@ -914,6 +920,20 @@ pub(super) fn group_rows(
                     *y += ch;
                     if cr.max.y >= rect.min.y && cr.min.y <= rect.max.y {
                         curve_row(app, ui, &CurveRowCx { p, layer, prop: pr, ectx, r: cr, x0: indent + 18.0, rgb }, actions);
+                    }
+                } else if let ParamUi::CustomUi { height, expanded } = pr.ui
+                    && super::custom_ui::is_open(app, pr.uid, expanded)
+                {
+                    let ch = height.max(24.0);
+                    let cr = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ch));
+                    *y += ch;
+                    if cr.max.y >= rect.min.y && cr.min.y <= rect.max.y {
+                        super::custom_ui::custom_ui_row(
+                            app,
+                            ui,
+                            &super::custom_ui::CustomUiRowCx { p, layer, prop: pr, fx, ectx, r: cr, x0: indent + 18.0 },
+                            actions,
+                        );
                     }
                 } else if app.ui.fx_slider_open.contains(&pr.uid) {
                     if matches!(pr.ui, ParamUi::Angle) {

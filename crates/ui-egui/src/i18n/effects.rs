@@ -104,9 +104,22 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
     }
 }
 
+/// Built-in translated name for effect `id` in `language`, without external pack overrides.
+pub(super) fn lookup_builtin_name(language: &str, id: &str) -> Option<&'static str> {
+    catalog(language).and_then(|c| c.row(id)).map(|(_, translated)| translated)
+}
+
+/// Built-in translated label for effect category `source` in `language`, without external pack overrides.
+pub(super) fn lookup_builtin_category(language: &str, source: &str) -> Option<&'static str> {
+    catalog(language).and_then(|c| c.category(source))
+}
+
 /// The effect's name to draw: the catalog row for `id`, else the registry's `english`.
 pub(crate) fn name(id: &str, english: &str) -> String {
-    catalog(current()).and_then(|c| c.row(id)).map_or_else(|| english.to_string(), |(_, translated)| translated.to_string())
+    super::external::lookup_effect(id, english)
+        .map(str::to_string)
+        .or_else(|| catalog(current()).and_then(|c| c.row(id)).map(|(_, translated)| translated.to_string()))
+        .unwrap_or_else(|| english.to_string())
 }
 
 /// The characters of `language`'s effect names and category labels, so the interface's font probe
@@ -148,7 +161,10 @@ pub(crate) fn group(id: &str, stored: &str) -> String {
 /// The label to draw for the effect category `source` (the generated Effect menu's submenus and
 /// Effects & Presets' folder rows), else `source`.
 pub(crate) fn category(source: &str) -> String {
-    catalog(current()).and_then(|c| c.category(source)).map_or_else(|| source.to_string(), str::to_string)
+    super::external::lookup_effect_category(source)
+        .map(str::to_string)
+        .or_else(|| catalog(current()).and_then(|c| c.category(source)).map(str::to_string))
+        .unwrap_or_else(|| source.to_string())
 }
 
 /// Does effect `id` (`english` when the language has no row) match the Effects & Presets search

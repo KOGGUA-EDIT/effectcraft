@@ -65,7 +65,7 @@ fn enum_properties_list_their_options() {
     call_json(&mut s, "execute_command", json!({"command": "layer.newText", "params": {"name": "T", "text": "Hello"}}));
     call_json(&mut s, "execute_command", json!({"command": "layer.addTextAnimator", "params": {"layer": "T", "properties": ["opacity"], "name": "A"}}));
     let path = "text/animators/animator/selectors/rangeSelector/advanced/shape";
-    let shapes = ["Square", "Ramp Up", "Ramp Down", "Triangle", "Round", "Smooth"];
+    let shapes = ["Square", "Ramp Up", "Ramp Down", "Triangle", "Round", "Smooth", "Bounce", "Elastic", "Back", "Expo", "Sine", "Sharp", "Wave"];
     let expected = json!(shapes.iter().enumerate().map(|(value, label)| json!({"value": value, "label": label})).collect::<Vec<_>>());
 
     let p = call_json(&mut s, "get_property", json!({"layer": "T", "path": path}));

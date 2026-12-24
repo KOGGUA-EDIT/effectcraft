@@ -127,6 +127,20 @@ pub enum PluginParamKind {
         #[serde(default)]
         rgb: bool,
     },
+    /// Interactive custom UI canvas (color wheels, curves, particle editors). Holds an optional
+    /// opaque state string; renders via `EffectPlugin::{ui_pixels, ui_draw, ui_event}`.
+    CustomUi {
+        #[serde(default)]
+        default: String,
+        #[serde(default = "default_custom_ui_height")]
+        height: f32,
+        #[serde(default)]
+        expanded: bool,
+    },
+}
+
+fn default_custom_ui_height() -> f32 {
+    160.0
 }
 
 /// Number of uniform samples a [`PluginParamKind::Curve`] channel flattens to (over `0.0..=1.0`),
@@ -195,18 +209,25 @@ impl PluginParamKind {
             PluginParamKind::Color { .. } => 4,
             PluginParamKind::Curve { rgb: false, .. } => CURVE_LUT_SAMPLES,
             PluginParamKind::Curve { rgb: true, .. } => CURVE_LUT_SAMPLES * 4,
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => 0,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::CustomUi { .. } => 0,
             _ => 1,
         }
     }
     /// Whether the parameter holds a string (it flattens to no `f64`s unless `Curve`, and one
     /// entry of [`PluginParams::texts`]).
     pub fn is_text(&self) -> bool {
-        matches!(self, PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Curve { .. })
+        matches!(self, PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Curve { .. } | PluginParamKind::CustomUi { .. })
     }
     /// Whether the kind needs plug-in API 2 (WebAssembly plug-ins can't carry it).
     pub fn needs_v2(&self) -> bool {
-        matches!(self, PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
+        matches!(
+            self,
+            PluginParamKind::Point3 { .. }
+                | PluginParamKind::Layer
+                | PluginParamKind::Text { .. }
+                | PluginParamKind::Hidden { .. }
+                | PluginParamKind::CustomUi { .. }
+        )
     }
 }
 
@@ -382,7 +403,10 @@ impl PluginManifest {
             {
                 return Err(format!("plug-in `{}`: point3 `{}` needs a finite default", self.id, p.id));
             }
-            if let PluginParamKind::Text { default } | PluginParamKind::Hidden { default } | PluginParamKind::Curve { default, .. } = &p.kind
+            if let PluginParamKind::Text { default }
+            | PluginParamKind::Hidden { default }
+            | PluginParamKind::Curve { default, .. }
+            | PluginParamKind::CustomUi { default, .. } = &p.kind
                 && default.len() > MAX_TEXT
             {
                 return Err(format!("plug-in `{}`: the default of `{}` is longer than {MAX_TEXT} bytes", self.id, p.id));
@@ -624,6 +648,360 @@ pub trait EffectPlugin: Send + Sync {
     fn overlay(&self, _params: &PluginParams, _time: f64, _layer_size: [f64; 2]) -> Result<Vec<OverlayOp>, String> {
         Ok(Vec::new())
     }
+    /// Optional vector drawing primitives for a `custom_ui` parameter in Effect Controls.
+    fn ui_draw(
+        &self,
+        _param_id: &str,
+        _params: &PluginParams,
+        _time: f64,
+        _size: [f32; 2],
+        _state: &str,
+        _histogram: Option<&[[u32; 256]; 5]>,
+    ) -> Result<Vec<UiDrawOp>, String> {
+        Ok(Vec::new())
+    }
+    /// Optional RGBA8 pixel buffer (`width * height * 4` bytes) for a `custom_ui` parameter in
+    /// Effect Controls (for custom color wheels, vectorscopes, waveforms, etc.).
+    fn ui_pixels(
+        &self,
+        _param_id: &str,
+        _params: &PluginParams,
+        _time: f64,
+        _width: u32,
+        _height: u32,
+        _state: &str,
+        _histogram: Option<&[[u32; 256]; 5]>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    /// Optional pointer / scroll event handler for a `custom_ui` parameter in Effect Controls.
+    fn ui_event(&self, _param_id: &str, _params: &PluginParams, _time: f64, _state: &str, _event: &UiEvent) -> Result<UiEventResponse, String> {
+        Ok(UiEventResponse::default())
+    }
+}
+
+/// A stop in a [`UiDrawOp::LinearGradient`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiGradientStop {
+    pub t: f32,
+    pub color: [f32; 4],
+}
+
+/// Horizontal text alignment for [`UiDrawOp::Text`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiTextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+fn default_ui_stroke_width() -> f32 {
+    1.0
+}
+fn default_ui_text_size() -> f32 {
+    12.0
+}
+
+/// A drawing primitive emitted by a plug-in's `custom_ui` canvas callback (`ec_ui_draw`).
+/// Coordinates are in canvas-local logical pixels (`[0, 0]` = top-left); colours are display sRGB
+/// `[r, g, b, a]` in `0.0..=1.0`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UiDrawOp {
+    Rect {
+        min: [f32; 2],
+        max: [f32; 2],
+        #[serde(default)]
+        fill: Option<[f32; 4]>,
+        #[serde(default)]
+        stroke: Option<[f32; 4]>,
+        #[serde(default = "default_ui_stroke_width")]
+        stroke_width: f32,
+        #[serde(default)]
+        rounding: f32,
+    },
+    LinearGradient {
+        min: [f32; 2],
+        max: [f32; 2],
+        from: [f32; 2],
+        to: [f32; 2],
+        stops: Vec<UiGradientStop>,
+        #[serde(default)]
+        rounding: f32,
+    },
+    Circle {
+        center: [f32; 2],
+        radius: f32,
+        #[serde(default)]
+        fill: Option<[f32; 4]>,
+        #[serde(default)]
+        stroke: Option<[f32; 4]>,
+        #[serde(default = "default_ui_stroke_width")]
+        stroke_width: f32,
+    },
+    Arc {
+        center: [f32; 2],
+        radius: f32,
+        start_angle: f32,
+        end_angle: f32,
+        color: [f32; 4],
+        #[serde(default = "default_ui_stroke_width")]
+        width: f32,
+    },
+    Polyline {
+        points: Vec<[f32; 2]>,
+        #[serde(default)]
+        fill: Option<[f32; 4]>,
+        #[serde(default)]
+        stroke: Option<[f32; 4]>,
+        #[serde(default = "default_ui_stroke_width")]
+        stroke_width: f32,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        dashed: bool,
+    },
+    Bezier {
+        p0: [f32; 2],
+        c1: [f32; 2],
+        c2: [f32; 2],
+        p1: [f32; 2],
+        color: [f32; 4],
+        #[serde(default = "default_ui_stroke_width")]
+        width: f32,
+    },
+    /// Indexed triangle mesh: each vertex is `[x, y, r, g, b, a]`.
+    Mesh {
+        vertices: Vec<[f32; 6]>,
+        indices: Vec<u32>,
+    },
+    Text {
+        at: [f32; 2],
+        text: String,
+        #[serde(default = "default_ui_text_size")]
+        size: f32,
+        color: [f32; 4],
+        #[serde(default)]
+        align: UiTextAlign,
+        #[serde(default)]
+        mono: bool,
+    },
+    Clip {
+        min: [f32; 2],
+        max: [f32; 2],
+    },
+    Unclip,
+}
+
+pub const MAX_UI_DRAW_OPS: usize = 2048;
+pub const MAX_UI_POINTS: usize = 4096;
+pub const MAX_UI_MESH_VERTS: usize = 8192;
+pub const MAX_UI_MESH_INDICES: usize = 24576;
+pub const MAX_UI_GRADIENT_STOPS: usize = 32;
+
+fn clamp_rgba(c: [f32; 4]) -> [f32; 4] {
+    c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 })
+}
+
+fn finite2(p: [f32; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+/// Clamp and bound untrusted `custom_ui` draw operations returned by a plug-in.
+pub fn sanitize_ui_draw_ops(ops: Vec<UiDrawOp>) -> Vec<UiDrawOp> {
+    ops.into_iter()
+        .take(MAX_UI_DRAW_OPS)
+        .filter_map(|op| match op {
+            UiDrawOp::Rect { min, max, fill, stroke, stroke_width, rounding } => {
+                if !finite2(min) || !finite2(max) {
+                    return None;
+                }
+                Some(UiDrawOp::Rect {
+                    min,
+                    max,
+                    fill: fill.map(clamp_rgba),
+                    stroke: stroke.map(clamp_rgba),
+                    stroke_width: if stroke_width.is_finite() { stroke_width.clamp(0.25, 32.0) } else { 1.0 },
+                    rounding: if rounding.is_finite() { rounding.clamp(0.0, 64.0) } else { 0.0 },
+                })
+            }
+            UiDrawOp::LinearGradient { min, max, from, to, stops, rounding } => {
+                if !finite2(min) || !finite2(max) || !finite2(from) || !finite2(to) || stops.is_empty() {
+                    return None;
+                }
+                let mut clean: Vec<UiGradientStop> = stops
+                    .into_iter()
+                    .take(MAX_UI_GRADIENT_STOPS)
+                    .filter(|s| s.t.is_finite())
+                    .map(|s| UiGradientStop { t: s.t.clamp(0.0, 1.0), color: clamp_rgba(s.color) })
+                    .collect();
+                if clean.is_empty() {
+                    return None;
+                }
+                clean.sort_by(|a, b| a.t.total_cmp(&b.t));
+                Some(UiDrawOp::LinearGradient {
+                    min,
+                    max,
+                    from,
+                    to,
+                    stops: clean,
+                    rounding: if rounding.is_finite() { rounding.clamp(0.0, 64.0) } else { 0.0 },
+                })
+            }
+            UiDrawOp::Circle { center, radius, fill, stroke, stroke_width } => {
+                if !finite2(center) || !radius.is_finite() {
+                    return None;
+                }
+                Some(UiDrawOp::Circle {
+                    center,
+                    radius: radius.clamp(0.5, 1024.0),
+                    fill: fill.map(clamp_rgba),
+                    stroke: stroke.map(clamp_rgba),
+                    stroke_width: if stroke_width.is_finite() { stroke_width.clamp(0.25, 32.0) } else { 1.0 },
+                })
+            }
+            UiDrawOp::Arc { center, radius, start_angle, end_angle, color, width } => {
+                if !finite2(center) || !radius.is_finite() || !start_angle.is_finite() || !end_angle.is_finite() {
+                    return None;
+                }
+                Some(UiDrawOp::Arc {
+                    center,
+                    radius: radius.clamp(0.5, 1024.0),
+                    start_angle,
+                    end_angle,
+                    color: clamp_rgba(color),
+                    width: if width.is_finite() { width.clamp(0.25, 32.0) } else { 1.0 },
+                })
+            }
+            UiDrawOp::Polyline { points, fill, stroke, stroke_width, closed, dashed } => {
+                let pts: Vec<[f32; 2]> = points.into_iter().take(MAX_UI_POINTS).filter(|p| finite2(*p)).collect();
+                if pts.len() < 2 {
+                    return None;
+                }
+                Some(UiDrawOp::Polyline {
+                    points: pts,
+                    fill: fill.map(clamp_rgba),
+                    stroke: stroke.map(clamp_rgba),
+                    stroke_width: if stroke_width.is_finite() { stroke_width.clamp(0.25, 32.0) } else { 1.0 },
+                    closed,
+                    dashed,
+                })
+            }
+            UiDrawOp::Bezier { p0, c1, c2, p1, color, width } => {
+                if !finite2(p0) || !finite2(c1) || !finite2(c2) || !finite2(p1) {
+                    return None;
+                }
+                Some(UiDrawOp::Bezier { p0, c1, c2, p1, color: clamp_rgba(color), width: if width.is_finite() { width.clamp(0.25, 32.0) } else { 1.0 } })
+            }
+            UiDrawOp::Mesh { vertices, indices } => {
+                let verts: Vec<[f32; 6]> = vertices
+                    .into_iter()
+                    .take(MAX_UI_MESH_VERTS)
+                    .filter(|v| v[0].is_finite() && v[1].is_finite())
+                    .map(|v| {
+                        let c = clamp_rgba([v[2], v[3], v[4], v[5]]);
+                        [v[0], v[1], c[0], c[1], c[2], c[3]]
+                    })
+                    .collect();
+                let n = verts.len() as u32;
+                let mut clean_idx = Vec::with_capacity(indices.len().min(MAX_UI_MESH_INDICES));
+                for tri in indices.into_iter().take(MAX_UI_MESH_INDICES).collect::<Vec<_>>().chunks_exact(3) {
+                    if tri[0] < n && tri[1] < n && tri[2] < n {
+                        clean_idx.extend_from_slice(tri);
+                    }
+                }
+                if verts.is_empty() || clean_idx.is_empty() {
+                    return None;
+                }
+                Some(UiDrawOp::Mesh { vertices: verts, indices: clean_idx })
+            }
+            UiDrawOp::Text { at, text, size, color, align, mono } => {
+                if !finite2(at) || text.is_empty() {
+                    return None;
+                }
+                let text: String = text.chars().take(256).collect();
+                Some(UiDrawOp::Text { at, text, size: if size.is_finite() { size.clamp(6.0, 96.0) } else { 12.0 }, color: clamp_rgba(color), align, mono })
+            }
+            UiDrawOp::Clip { min, max } => {
+                if !finite2(min) || !finite2(max) {
+                    return None;
+                }
+                Some(UiDrawOp::Clip { min, max })
+            }
+            UiDrawOp::Unclip => Some(UiDrawOp::Unclip),
+        })
+        .collect()
+}
+
+/// Pointer / wheel event delivered to a `custom_ui` canvas (`ec_ui_event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiEventKind {
+    Down,
+    Drag,
+    Up,
+    DoubleClick,
+    Hover,
+    Scroll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiEventButton {
+    Primary,
+    Secondary,
+    Middle,
+    #[default]
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiEvent {
+    pub kind: UiEventKind,
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub width: f32,
+    pub height: f32,
+    pub button: UiEventButton,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiCursor {
+    Default,
+    Pointer,
+    Grab,
+    Grabbing,
+    Crosshair,
+    Move,
+    ResizeHorizontal,
+    ResizeVertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiParamUpdate {
+    pub id: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiEventResponse {
+    #[serde(default, rename = "setParams")]
+    pub set_params: Vec<UiParamUpdate>,
+    #[serde(default)]
+    pub cursor: Option<UiCursor>,
+    #[serde(default)]
+    pub repaint: bool,
 }
 
 static SLOTS: [OnceLock<Arc<dyn EffectPlugin>>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
@@ -709,6 +1087,10 @@ fn param_spec(p: &PluginParam) -> ParamSpec {
         PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
         PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
+        PluginParamKind::CustomUi { default, height, expanded } => (
+            Value::Str(default.clone()),
+            ParamUi::CustomUi { height: if height.is_finite() { height.clamp(24.0, 1024.0) } else { 160.0 }, expanded: *expanded },
+        ),
         PluginParamKind::Curve { default, rgb } => {
             let def = if default.is_empty() {
                 if *rgb { r#"{"rgb":"0,0 1,1","red":"0,0 1,1","green":"0,0 1,1","blue":"0,0 1,1"}"#.to_string() } else { "0,0 1,1".to_string() }
@@ -852,7 +1234,7 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
                 };
                 flatten_curve_value(s, *rgb, &mut out);
             }
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => {}
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::CustomUi { .. } => {}
             PluginParamKind::Slider { default, .. } | PluginParamKind::Angle { default } => out.push(v.map(Value::as_f64).unwrap_or(*default)),
         }
     }
@@ -864,7 +1246,10 @@ pub fn flatten_texts(m: &PluginManifest, params: &Params) -> Vec<String> {
     m.params
         .iter()
         .filter_map(|p| match &p.kind {
-            PluginParamKind::Text { default } | PluginParamKind::Hidden { default } | PluginParamKind::Curve { default, .. } => Some(match params.get(&p.id) {
+            PluginParamKind::Text { default }
+            | PluginParamKind::Hidden { default }
+            | PluginParamKind::Curve { default, .. }
+            | PluginParamKind::CustomUi { default, .. } => Some(match params.get(&p.id) {
                 Some(Value::Str(s)) => s.clone(),
                 _ => default.clone(),
             }),

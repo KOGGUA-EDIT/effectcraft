@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use effectcraft_effects::plugin::PluginManifest;
+use effectcraft_effects::plugin::{PluginManifest, UiDrawOp, UiEvent, UiEventResponse};
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this build speaks. A helper that answers `hello` with another version
@@ -110,6 +110,44 @@ pub enum Request {
     Params { values: Option<(Vec<f64>, Vec<String>)> },
     /// The effect instance is gone; the helper may free what it keeps for it. No reply.
     Destroy { instance: u64 },
+    /// Optional vector drawing callback for a `custom_ui` parameter → [`Reply::UiDraw`].
+    UiDraw {
+        effect: String,
+        param_id: String,
+        time: f64,
+        size: [f32; 2],
+        state: String,
+        flat: Vec<f64>,
+        #[serde(default)]
+        texts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        histogram: Option<Vec<u32>>,
+    },
+    /// Optional RGBA8 pixel callback for a `custom_ui` parameter → [`Reply::UiPixels`].
+    UiPixels {
+        effect: String,
+        param_id: String,
+        time: f64,
+        width: u32,
+        height: u32,
+        state: String,
+        flat: Vec<f64>,
+        #[serde(default)]
+        texts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        histogram: Option<Vec<u32>>,
+    },
+    /// Optional pointer / scroll event callback for a `custom_ui` parameter → [`Reply::UiEvent`].
+    UiEvent {
+        effect: String,
+        param_id: String,
+        time: f64,
+        state: String,
+        event: UiEvent,
+        flat: Vec<f64>,
+        #[serde(default)]
+        texts: Vec<String>,
+    },
     /// Heartbeat → [`Reply::Pong`].
     Ping,
     /// Exit. No reply. (Closing stdin means the same.)
@@ -124,6 +162,9 @@ pub struct RemoteEffect {
     /// Whether to ask [`Request::Padding`] before every render (otherwise no padding).
     #[serde(default)]
     pub padding: bool,
+    /// Whether the effect provides `custom_ui` callbacks (`ui_draw` / `ui_pixels` / `ui_event`).
+    #[serde(default)]
+    pub custom_ui: bool,
 }
 
 /// Helper → EffectCraft.
@@ -163,11 +204,74 @@ pub enum Reply {
     },
     /// The render finished; the result is in the request's frame.
     Done,
+    UiDraw {
+        ops: Vec<UiDrawOp>,
+    },
+    UiPixels {
+        #[serde(default)]
+        rgba: Option<String>,
+    },
+    UiEvent {
+        response: UiEventResponse,
+    },
     /// The request failed (the helper keeps running).
     Error {
         message: String,
     },
     Pong,
+}
+
+/// Zero-dependency standard base64 encoder for `custom_ui` RGBA8 pixel buffers.
+pub fn b64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let idx = [((n >> 18) & 63) as usize, ((n >> 12) & 63) as usize, ((n >> 6) & 63) as usize, (n & 63) as usize];
+        out.push(T.get(idx[0]).copied().unwrap_or(b'A') as char);
+        out.push(T.get(idx[1]).copied().unwrap_or(b'A') as char);
+        out.push(if chunk.len() > 1 { T.get(idx[2]).copied().unwrap_or(b'A') as char } else { '=' });
+        out.push(if chunk.len() > 2 { T.get(idx[3]).copied().unwrap_or(b'A') as char } else { '=' });
+    }
+    out
+}
+
+/// Zero-dependency standard base64 decoder for `custom_ui` RGBA8 pixel buffers.
+pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for q in clean.chunks_exact(4) {
+        let (a, b, c, d) = (q[0], q[1], q[2], q[3]);
+        let v0 = val(a).ok_or_else(|| "invalid base64 byte".to_string())?;
+        let v1 = val(b).ok_or_else(|| "invalid base64 byte".to_string())?;
+        let v2 = if c == b'=' { 0 } else { val(c).ok_or_else(|| "invalid base64 byte".to_string())? };
+        let v3 = if d == b'=' { 0 } else { val(d).ok_or_else(|| "invalid base64 byte".to_string())? };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xff) as u8);
+        if c != b'=' {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if d != b'=' {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// A reply as one protocol line (with [`MAGIC`] and the newline).

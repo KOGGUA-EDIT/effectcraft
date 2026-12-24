@@ -5,8 +5,12 @@
 
 use crate::EffectcraftApp;
 
+/// Display-time translations for effect & plug-in parameters, groups and popups.
+pub(crate) mod effect_params;
 /// Effect names, keyed by effect id (#821).
 pub(crate) mod effects;
+/// User-editable external UI language packs (`<settings>/Translations/<lang>.json`).
+pub(crate) mod external;
 /// Display-time translations for ScriptUI windows (translation packs under `Scripts/translations`).
 pub(crate) mod scriptui;
 /// Translations for the panels, tooltips and dialogs below the menu bar (see the module docs).
@@ -377,6 +381,16 @@ pub(crate) fn command_label<'a>(command: &str, source: &'a str) -> &'a str {
 pub(crate) fn settings_page_title(title: &str) -> &str {
     let menu = menu_catalog(ui::current()).and_then(|c| c.iter().find(|(id, en, _)| *id == "app.settings" && en.strip_suffix("...") == Some(title)));
     menu.and_then(|(_, _, translated)| translated.strip_suffix("...")).unwrap_or_else(|| tr(title))
+}
+
+/// Every `(command, English label)` pair in the built-in menu catalog.
+pub(super) fn menu_english_keys() -> Vec<(&'static str, &'static str)> {
+    menu_catalog("zh-hans").map_or_else(Vec::new, |c| c.iter().map(|(cmd, en, _)| (*cmd, *en)).collect())
+}
+
+/// Built-in menu translation for `(language, command, English label)`.
+pub(super) fn lookup_builtin_menu(language: &str, command: &str, source: &str) -> Option<&'static str> {
+    menu_catalog(language)?.iter().find(|(id, en, _)| *id == command && *en == source).map(|(_, _, translated)| *translated)
 }
 
 /// `source` looked up in `catalog` by (command, English label); the source itself when the pair is
@@ -939,6 +953,12 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("layer.applyTextPreset", "Blur In", "模糊进入"),
     ("layer.applyTextPreset", "Jitter", "抖动"),
     ("layer.applyTextPreset", "Drop In Lines", "行落下"),
+    ("layer.applyTextPreset", "Bounce Drop", "彈跳落入"),
+    ("layer.applyTextPreset", "Elastic Pop", "彈性彈出"),
+    ("layer.applyTextPreset", "Wave Ripple", "波浪起伏"),
+    ("layer.applyTextPreset", "Bounce Drop", "弹跳落入"),
+    ("layer.applyTextPreset", "Elastic Pop", "弹性弹出"),
+    ("layer.applyTextPreset", "Wave Ripple", "波浪起伏"),
     ("anim.addKeyframe", "Add Keyframe", "添加关键帧"),
     ("keys.toggleHold", "Toggle Hold Keyframe", "切换定格关键帧"),
     ("keys.setMuted", "Mute Keyframes", "静音关键帧"),
@@ -2219,6 +2239,12 @@ const TRADITIONAL_CHINESE: &[(&str, &str, &str)] = &[
     ("layer.applyTextPreset", "Blur In", "模糊進入"),
     ("layer.applyTextPreset", "Jitter", "抖動"),
     ("layer.applyTextPreset", "Drop In Lines", "行落下"),
+    ("layer.applyTextPreset", "Bounce Drop", "彈跳落入"),
+    ("layer.applyTextPreset", "Elastic Pop", "彈性彈出"),
+    ("layer.applyTextPreset", "Wave Ripple", "波浪起伏"),
+    ("layer.applyTextPreset", "Bounce Drop", "弹跳落入"),
+    ("layer.applyTextPreset", "Elastic Pop", "弹性弹出"),
+    ("layer.applyTextPreset", "Wave Ripple", "波浪起伏"),
     ("anim.addKeyframe", "Add Keyframe", "新增關鍵影格"),
     ("keys.toggleHold", "Toggle Hold Keyframe", "切換定格關鍵影格"),
     ("keys.setMuted", "Mute Keyframes", "靜音關鍵影格"),
@@ -2857,6 +2883,9 @@ const JAPANESE: &[(&str, &str, &str)] = &[
     ("layer.applyTextPreset", "Blur In", "ブラーイン"),
     ("layer.applyTextPreset", "Jitter", "ジッター"),
     ("layer.applyTextPreset", "Drop In Lines", "行をドロップイン"),
+    ("layer.applyTextPreset", "Bounce Drop", "バウンスドロップ"),
+    ("layer.applyTextPreset", "Elastic Pop", "エラスティックポップ"),
+    ("layer.applyTextPreset", "Wave Ripple", "ウェーブリップル"),
     ("anim.addKeyframe", "Add Keyframe", "キーフレームを追加"),
     ("keys.toggleHold", "Toggle Hold Keyframe", "停止したキーフレームの切り替え"),
     ("keys.setMuted", "Mute Keyframes", "キーフレームをミュート"),

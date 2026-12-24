@@ -1809,3 +1809,17 @@ fn setting_the_appearance_page_drops_use_gradients() {
     let err = p.set("appearance.useGradients", serde_json::json!(true)).unwrap_err();
     assert!(err.contains("unknown setting"), "{err}");
 }
+
+#[test]
+fn panel_gradients_defaults_on_and_round_trips() {
+    let mut p = Prefs::default();
+    assert!(p.appearance.panel_gradients);
+    assert_eq!(p.get("appearance.panelGradients").unwrap(), serde_json::json!(true));
+
+    p.set("appearance.panelGradients", serde_json::json!(false)).unwrap();
+    assert!(!p.appearance.panel_gradients);
+    assert_eq!(p.get("appearance.panelGradients").unwrap(), serde_json::json!(false));
+
+    let reloaded = Prefs::from_json(&p.to_json());
+    assert!(!reloaded.appearance.panel_gradients);
+}

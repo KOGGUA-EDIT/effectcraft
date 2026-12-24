@@ -765,6 +765,14 @@ impl Layer {
             let masks = self.masks().into_iter().flat_map(|m| m.groups().map(|g| g.name.clone()));
             return Some(std::iter::once("None".to_string()).chain(masks).collect::<Vec<_>>().into());
         }
+        if p.match_id == "shape"
+            && self
+                .props
+                .parent_of(p.uid)
+                .is_some_and(|adv| adv.match_id == "advanced" && self.props.parent_of(adv.uid).is_some_and(|s| s.match_id == "rangeSelector"))
+        {
+            return Some(crate::build::RANGE_SHAPES.iter().map(|s| (*s).to_string()).collect::<Vec<_>>().into());
+        }
         match &p.ui {
             ParamUi::Popup { options } => Some(options.as_slice().into()),
             _ => None,

@@ -174,6 +174,60 @@ pub fn text_animator(ids: &mut Ids, name: &str, props: Vec<Property>) -> PropGro
 
 const BASED_ON: &[&str] = &["Characters", "Characters Excluding Spaces", "Words", "Lines"];
 const SEL_MODES: &[&str] = &["Add", "Subtract", "Intersect", "Min", "Max", "Difference"];
+pub const RANGE_SHAPES: &[&str] =
+    &["Square", "Ramp Up", "Ramp Down", "Triangle", "Round", "Smooth", "Bounce", "Elastic", "Back", "Expo", "Sine", "Sharp", "Wave"];
+
+/// Hidden horizontal-mirror flag for Range Selector Shape profiles.
+fn range_reverse_shape(ids: &mut Ids) -> Property {
+    fixed(ids.prop("reverseShape", "Reverse Shape", Value::Bool(false)).with_ui(ParamUi::Hidden))
+}
+
+fn range_curve_freq(ids: &mut Ids) -> Property {
+    ids.prop("curveFreq", "Curve Frequency", Value::Scalar(2.0)).with_ui(slider(0.25, 10.0, 0.25, 6.0, 2))
+}
+
+fn range_curve_strength(ids: &mut Ids) -> Property {
+    ids.prop("curveStrength", "Curve Strength", Value::Scalar(100.0)).with_ui(slider(0.0, 300.0, 0.0, 200.0, 0))
+}
+
+fn range_curve_decay(ids: &mut Ids) -> Property {
+    ids.prop("curveDecay", "Curve Decay", Value::Scalar(5.0)).with_ui(slider(0.0, 20.0, 0.0, 12.0, 1))
+}
+
+/// Adds Range Selector `reverseShape`, `curveFreq`, `curveStrength`, and `curveDecay` to text
+/// animators saved before they existed.
+pub fn upgrade_text_animators(ids: &mut Ids, text: &mut PropGroup) -> bool {
+    let Some(anims) = text.sub_mut("animators") else { return false };
+    let mut changed = false;
+    for a in &mut anims.children {
+        let Node::Group(a) = a else { continue };
+        let Some(sels) = a.sub_mut("selectors") else { continue };
+        for s in &mut sels.children {
+            let Node::Group(s) = s else { continue };
+            if s.match_id != "rangeSelector" {
+                continue;
+            }
+            let Some(adv) = s.sub_mut("advanced") else { continue };
+            let mut at = adv.children.iter().position(|c| c.match_id() == "shape").map_or(adv.children.len(), |i| i + 1);
+            let specs: &[(&str, fn(&mut Ids) -> Property)] = &[
+                ("reverseShape", range_reverse_shape),
+                ("curveFreq", range_curve_freq),
+                ("curveStrength", range_curve_strength),
+                ("curveDecay", range_curve_decay),
+            ];
+            for (id, build_prop) in specs {
+                if let Some(pos) = adv.children.iter().position(|c| c.match_id() == *id) {
+                    at = at.max(pos + 1);
+                } else {
+                    adv.children.insert(at, build_prop(ids).into());
+                    at += 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
 
 pub fn range_selector(ids: &mut Ids, name: &str) -> PropGroup {
     let mut g = ids.group("rangeSelector", name);
@@ -184,7 +238,11 @@ pub fn range_selector(ids: &mut Ids, name: &str) -> PropGroup {
         .with(fixed(ids.prop("basedOn", "Based On", Value::Enum(0)).with_ui(popup(BASED_ON))))
         .with(fixed(ids.prop("mode", "Mode", Value::Enum(0)).with_ui(popup(SEL_MODES))))
         .with(ids.prop("amount", "Amount", Value::Scalar(100.0)).with_ui(slider(-100.0, 100.0, -100.0, 100.0, 0)))
-        .with(fixed(ids.prop("shape", "Shape", Value::Enum(0)).with_ui(popup(&["Square", "Ramp Up", "Ramp Down", "Triangle", "Round", "Smooth"]))))
+        .with(fixed(ids.prop("shape", "Shape", Value::Enum(0)).with_ui(popup(RANGE_SHAPES))))
+        .with(range_reverse_shape(ids))
+        .with(range_curve_freq(ids))
+        .with(range_curve_strength(ids))
+        .with(range_curve_decay(ids))
         .with(ids.prop("smoothness", "Smoothness", Value::Scalar(100.0)).with_ui(slider(0.0, 100.0, 0.0, 100.0, 0)))
         .with(ids.prop("easeHigh", "Ease High", Value::Scalar(0.0)).with_ui(slider(-100.0, 100.0, -100.0, 100.0, 0)))
         .with(ids.prop("easeLow", "Ease Low", Value::Scalar(0.0)).with_ui(slider(-100.0, 100.0, -100.0, 100.0, 0)))

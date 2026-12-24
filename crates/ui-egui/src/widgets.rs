@@ -70,6 +70,15 @@ const HOT_EDITOR_EXTRA_W: f32 = 24.0;
 /// while it is typed into. `typing` forces that (`Some(true)`) or the field at rest (`Some(false)`).
 pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32, typing: Option<bool>) -> f32 {
     let width = hot_number_text(ui, value, decimals, suffix, color).size().x;
+    hot_width_for(ui, id, width, typing)
+}
+
+pub(crate) fn hot_text_width(ui: &Ui, id: egui::Id, text: &str, color: Color32, typing: Option<bool>) -> f32 {
+    let width = ui.painter().layout_no_wrap(text.to_owned(), Tokens::ui(12.0), color).size().x;
+    hot_width_for(ui, id, width, typing)
+}
+
+fn hot_width_for(ui: &Ui, id: egui::Id, width: f32, typing: Option<bool>) -> f32 {
     let pass = ui.ctx().cumulative_pass_nr();
     let editing = typing.unwrap_or_else(|| {
         ui.data_mut(|data| {
@@ -98,6 +107,7 @@ fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Co
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
 /// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
+/// Leaving the text unchanged, including after text Undo, preserves the stored precision.
 /// Returns (response, Some(new value) when changed, drag finished).
 pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
     let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
@@ -133,6 +143,7 @@ pub fn hot_number_step_at(
 ) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>) {
     let HotSpec { speed, range, decimals, suffix } = *spec;
     let editing_id = id.with("editing");
+    let initial_id = id.with("edit-initial");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
     if ui.is_enabled() && tab_stop(ui, id) && editing.is_none() {
         editing = Some(format!("{value:.decimals$}"));
@@ -140,6 +151,7 @@ pub fn hot_number_step_at(
     let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
     let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
     if let Some(mut buf) = editing {
+        let initial = ui.data_mut(|d| d.get_temp_mut_or_insert_with(initial_id, || buf.clone()).clone());
         let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
@@ -157,8 +169,10 @@ pub fn hot_number_step_at(
         let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
-            // shown (#3195).
-            if !follows_other_value(ui)
+            // shown (#3195). Leaving a rounded number unchanged (also after text Undo) preserves
+            // stored precision.
+            if buf != initial
+                && !follows_other_value(ui)
                 && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
@@ -172,6 +186,7 @@ pub fn hot_number_step_at(
                 crate::pointer_wrap::end_typed_gesture(ui.ctx());
             }
             ui.data_mut(|d| d.remove::<String>(editing_id));
+            ui.data_mut(|d| d.remove::<String>(initial_id));
             if let Some(back) = tab {
                 r.surrender_focus();
                 let (key, pass) = (tab_order_id(ui), ui.ctx().cumulative_pass_nr());
@@ -214,6 +229,110 @@ pub fn hot_number_step_at(
     }
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(editing_id, format!("{value:.decimals$}")));
+    }
+    (rect, out, resp.drag_stopped(), None)
+}
+
+/// Scrubbable hot-text time field (used for Time Remap, #3071): displays `display` (timecode,
+/// frames, or feet+frames), drags horizontally at `speed` frames per pixel (converted to stored
+/// units by `unit_scale`), and parses committed typed input via `parse`. Leaving the text
+/// unchanged, including after text Undo, preserves the full stored value.
+#[allow(clippy::too_many_arguments)]
+pub fn hot_time_at<F>(
+    ui: &mut Ui,
+    rect_min: egui::Pos2,
+    id: egui::Id,
+    value: f64,
+    display: &str,
+    speed: f64,
+    unit_scale: f64,
+    range: (f64, f64),
+    t: &Tokens,
+    parse: F,
+) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>)
+where
+    F: FnOnce(&str) -> Option<(f64, Option<crate::num_math::Step>)>,
+{
+    let editing_id = id.with("editing");
+    let initial_id = id.with("edit-initial");
+    let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
+    if ui.is_enabled() && tab_stop(ui, id) && editing.is_none() {
+        editing = Some(display.to_owned());
+    }
+    let galley = ui.painter().layout_no_wrap(display.to_owned(), Tokens::ui(12.0), t.hot_text);
+    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
+    if let Some(mut buf) = editing {
+        let initial = ui.data_mut(|d| d.get_temp_mut_or_insert_with(initial_id, || buf.clone()).clone());
+        let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
+        let r = child.add(
+            egui::TextEdit::singleline(&mut buf)
+                .id(id.with("text"))
+                .desired_width(er.width())
+                .font(Tokens::ui(12.0))
+                .margin(egui::Margin::symmetric(2, 1))
+                .lock_focus(true),
+        );
+        crate::pointer_wrap::track_typing(&r);
+        let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
+        let (mut out, mut step) = (None, None);
+        if r.lost_focus() || tab.is_some() {
+            if buf != initial
+                && !follows_other_value(ui)
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some((v, s)) = parse(&buf)
+                && v.is_finite()
+            {
+                out = Some(v.clamp(range.0, range.1));
+                step = s;
+            }
+            if out.is_some() {
+                crate::pointer_wrap::end_typed_gesture(ui.ctx());
+            }
+            ui.data_mut(|d| d.remove::<String>(editing_id));
+            ui.data_mut(|d| d.remove::<String>(initial_id));
+            if let Some(back) = tab {
+                r.surrender_focus();
+                let (key, pass) = (tab_order_id(ui), ui.ctx().cumulative_pass_nr());
+                ui.data_mut(|d| d.get_temp_mut_or_default::<TabOrder>(key).pending = Some((id, back, pass)));
+            }
+        } else {
+            keep_focus(ui.ctx(), &r, &buf);
+            ui.data_mut(|d| d.insert_temp(editing_id, buf));
+        }
+        return (er, out, out.is_some(), step);
+    }
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    crate::pointer_wrap::track(&resp);
+    let col = if resp.hovered() || resp.dragged() { t.accent_hover } else { t.hot_text };
+    ui.painter().galley_with_override_text_color(rect.min + vec2(2.0, 2.0), galley, col);
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let y = rect.max.y - 2.0;
+    ui.painter().line_segment(
+        [pos2(rect.min.x + 2.0, y), pos2(rect.max.x - 2.0, y)],
+        egui::Stroke::new(1.0, col.gamma_multiply(if resp.hovered() { 0.8 } else { 0.35 })),
+    );
+    let mut out = None;
+    if resp.dragged() {
+        let dx = resp.drag_delta().x as f64;
+        let mult = ui.input(|i| {
+            if i.modifiers.shift {
+                10.0
+            } else if i.modifiers.command && !proportional_scrub(i.modifiers) {
+                0.1
+            } else {
+                1.0
+            }
+        });
+        let nv = (value + dx * speed * mult * unit_scale).clamp(range.0, range.1);
+        if (nv - value).abs() > f64::EPSILON {
+            out = Some(nv);
+        }
+    }
+    if resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(editing_id, display.to_owned()));
     }
     (rect, out, resp.drag_stopped(), None)
 }

@@ -326,6 +326,7 @@ impl EffectcraftApp {
         // commands handled here use the right catalog already.
         let language = crate::i18n::language(self);
         crate::i18n::set_current(language);
+        crate::i18n::external::sync_current(language, self.session.config.as_deref());
         // #1089: a font-menu rescan runs off the UI thread. Poll it on the logic tick so the
         // status and the menu update even when the window is not painting.
         crate::panels::text_panels::poll_font_rescan(self, ctx);
@@ -490,6 +491,7 @@ impl EffectcraftApp {
         panels::viewer_text::install_hooks(ctx);
         let language = crate::i18n::language(self);
         crate::i18n::set_current(language);
+        crate::i18n::external::sync_current(language, self.session.config.as_deref());
         if (!self.styled || self.styled_language != language) && self.synthetic_in_flight {
             // The install needs a pass that draws nothing, but this pass has already applied a
             // synthetic batch: defer the theme/font install by one pass instead of dropping the
@@ -633,6 +635,7 @@ impl EffectcraftApp {
         self.apply_prefs(&ctx);
         // Video Preview is a second viewport: only a real pass can update it.
         prefs_live::frame(self, &ctx);
+        panels::effect_controls::draw_popouts(self, &ctx);
         self.auto.begin_frame();
         panels::viewer_tools::clear_sample_source(&ctx);
         if let Some(rect) = crate::color_picker::take_automation(&ctx) {

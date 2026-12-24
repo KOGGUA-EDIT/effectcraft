@@ -193,6 +193,71 @@
           ]
         }
       ]
+    },
+    {
+      "id": "bounceDrop",
+      "name": "Bounce Drop",
+      "description": "Characters drop from above and bounce into place, left to right.",
+      "animators": [
+        {
+          "name": "Bounce Drop",
+          "properties": { "position": [0, -120, 0] },
+          "selectors": [
+            {
+              "kind": "range",
+              "set": { "advanced/shape": 6, "advanced/curveFreq": 2.5, "advanced/curveStrength": 115, "advanced/curveDecay": 5.0 },
+              "keys": { "offset": [[0, -100], [1.5, 100]] }
+            }
+          ]
+        },
+        {
+          "name": "Bounce Reveal",
+          "properties": { "opacity": 0 },
+          "selectors": [
+            {
+              "kind": "range",
+              "set": { "advanced/shape": 1, "end": 20 },
+              "keys": { "offset": [[0, -20], [1.2, 100]] }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "elasticPop",
+      "name": "Elastic Pop",
+      "description": "Characters spring in from below with an elastic overshoot, left to right.",
+      "animators": [
+        {
+          "name": "Elastic Pop",
+          "properties": { "scale": [0, 0, 100], "position": [0, 40, 0] },
+          "selectors": [
+            {
+              "kind": "range",
+              "set": { "advanced/shape": 7, "advanced/curveFreq": 2.0, "advanced/curveStrength": 110, "advanced/curveDecay": 6.0 },
+              "keys": { "offset": [[0, -100], [1.5, 100]] }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "waveRipple",
+      "name": "Wave Ripple",
+      "description": "A sinusoidal ripple lifts and rocks characters across the line.",
+      "animators": [
+        {
+          "name": "Wave Ripple",
+          "properties": { "position": [0, -35, 0], "rotation": 10 },
+          "selectors": [
+            {
+              "kind": "range",
+              "set": { "advanced/shape": 12, "advanced/curveFreq": 1.5, "advanced/curveStrength": 100, "end": 60 },
+              "keys": { "offset": [[0, -60], [1.6, 100]] }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

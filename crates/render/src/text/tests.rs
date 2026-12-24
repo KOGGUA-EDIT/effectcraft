@@ -1428,3 +1428,73 @@ fn selector_evaluations_are_counted_across_the_layer_not_timed() {
     assert!([b.take(), b.take(), b.take()].iter().all(|t| *t));
     assert!(!b.take() && !b.take());
 }
+
+#[test]
+fn extended_range_shapes_drive_bounce_overshoot_and_wave() {
+    // Bounce (6): non-monotonic bounce displacement across characters during a sweep.
+    let (mut p, cid, comp) = setup(400, 200);
+    let mut l = text_layer(&mut p, &comp, doc("ABCDEFGHIJ", 30.0));
+    animator(&mut p, &mut l, &["position"], &["range"]);
+    set(&mut l, "text/animators/#1/properties/position", Value::Vec3([0.0, -100.0, 0.0]));
+    set(&mut l, "text/animators/#1/selectors/#1/advanced/shape", Value::Enum(6));
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let ys: Vec<f64> = {
+        let c = ctx(&p, cid, 0.0);
+        let l = &p.comp(cid).unwrap().layers[0];
+        let lay = layout_doc(&source_text(&c, l).unwrap());
+        char_transforms(&c, l, l.props.sub("text").unwrap(), &lay).into_iter().map(|xf| xf.offset[1]).collect()
+    };
+    assert!(ys.windows(2).any(|w| w[1] > w[0]) && ys.windows(2).any(|w| w[1] < w[0]), "bounce should rebound: {ys:?}");
+
+    // Reverse Shape flips the Bounce displacement order across characters.
+    let l = &mut p.comp_mut(cid).unwrap().layers[0];
+    set(l, "text/animators/#1/selectors/#1/advanced/reverseShape", Value::Bool(true));
+    let rev_ys: Vec<f64> = {
+        let c = ctx(&p, cid, 0.0);
+        let l = &p.comp(cid).unwrap().layers[0];
+        let lay = layout_doc(&source_text(&c, l).unwrap());
+        char_transforms(&c, l, l.props.sub("text").unwrap(), &lay).into_iter().map(|xf| xf.offset[1]).collect()
+    };
+    for (a, b) in ys.iter().zip(rev_ys.iter().rev()) {
+        assert!((a - b).abs() < 1e-9, "reversed bounce should mirror: {ys:?} vs {rev_ys:?}");
+    }
+    let l = &mut p.comp_mut(cid).unwrap().layers[0];
+    set(l, "text/animators/#1/selectors/#1/advanced/reverseShape", Value::Bool(false));
+
+    // Elastic (7): negative overshoot pushes animated scale past 100%.
+    let mut next = p.next_id;
+    let scale_prop = build::text_anim_props(&mut Ids(&mut next), "scale", false);
+    p.next_id = next;
+    let l = &mut p.comp_mut(cid).unwrap().layers[0];
+    if let Some(pg) = l.props.group_mut("text/animators/#1/properties") {
+        pg.children.retain(|c| c.match_id() != "scale");
+        for mut pr in scale_prop {
+            pr.value = Value::Vec3([0.0, 0.0, 100.0]);
+            pg.children.push(pr.into());
+        }
+    }
+    set(l, "text/animators/#1/selectors/#1/advanced/shape", Value::Enum(7));
+    let scales: Vec<f64> = {
+        let c = ctx(&p, cid, 0.0);
+        let l = &p.comp(cid).unwrap().layers[0];
+        let lay = layout_doc(&source_text(&c, l).unwrap());
+        char_transforms(&c, l, l.props.sub("text").unwrap(), &lay).into_iter().map(|xf| xf.scale[0]).collect()
+    };
+    assert!(scales.iter().any(|&s| s > 1.0), "elastic should overshoot above 100%: {scales:?}");
+
+    // Wave (12): early-in-range chars shift up (< 0), late-in-range shift down (> 0), outside stays 0.
+    let l = &mut p.comp_mut(cid).unwrap().layers[0];
+    set(l, "text/animators/#1/properties/position", Value::Vec3([0.0, -40.0, 0.0]));
+    set(l, "text/animators/#1/selectors/#1/advanced/shape", Value::Enum(12));
+    set(l, "text/animators/#1/selectors/#1/start", Value::Scalar(20.0));
+    set(l, "text/animators/#1/selectors/#1/end", Value::Scalar(80.0));
+    let wave_ys: Vec<f64> = {
+        let c = ctx(&p, cid, 0.0);
+        let l = &p.comp(cid).unwrap().layers[0];
+        let lay = layout_doc(&source_text(&c, l).unwrap());
+        char_transforms(&c, l, l.props.sub("text").unwrap(), &lay).into_iter().map(|xf| xf.offset[1]).collect()
+    };
+    assert_eq!(wave_ys[0], 0.0);
+    assert_eq!(wave_ys[9], 0.0);
+    assert!(wave_ys.iter().any(|&y| y < 0.0) && wave_ys.iter().any(|&y| y > 0.0), "wave should alternate sign: {wave_ys:?}");
+}
