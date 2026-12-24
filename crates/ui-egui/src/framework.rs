@@ -103,7 +103,7 @@ impl EffectcraftApp {
         self.forwarded.clips.extend(clipboard_events(&output));
         let mode = if self.tokens.kind.is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         let scale = self.session.prefs.appearance.ui_scale as f32 / 100.0;
-        let root = RootEnv::new().mode(mode).scale(Scale::new(scale));
+        let root = RootEnv::new().mode(mode).scale(Scale::new(scale)).library_theme(crate::theme::craft_theme_def(&self.tokens));
         let app_modal = self.floats_blocked(ctx).then_some(ViewportId::ROOT);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host)).app_modal(app_modal)
     }

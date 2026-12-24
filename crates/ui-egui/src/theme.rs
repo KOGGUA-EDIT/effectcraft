@@ -961,3 +961,130 @@ mod tests {
         install_script_fallbacks(&mut fonts, "system");
     }
 }
+
+/// Build (and cache) a `craft-theme` definition derived from [`Tokens`] so `craft-ui`'s `DockArea`
+/// uses EffectCraft's soft dark/light surfaces and rounded corners instead of the industrial
+/// built-in fallback.
+pub fn craft_theme_def(t: &Tokens) -> Arc<craft_theme::ThemeDef> {
+    use std::sync::Mutex;
+    type Key = (ThemeKind, Color32, Color32, Color32);
+    static CACHE: Mutex<Option<(Key, Arc<craft_theme::ThemeDef>)>> = Mutex::new(None);
+    let key = (t.kind, t.app_bg, t.panel_bg, t.accent);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached_key, def)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Arc::clone(def);
+    }
+    let def = Arc::new(build_craft_theme_def(t).unwrap_or_else(|_| craft_theme::builtins()[0].clone()));
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((key, Arc::clone(&def)));
+    }
+    def
+}
+
+fn build_craft_theme_def(t: &Tokens) -> Result<craft_theme::ThemeDef, String> {
+    let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let hex_a = |c: Color32, a: u8| format!("#{:02x}{:02x}{:02x}{:02x}", c.r(), c.g(), c.b(), a);
+    let mode_map = |m: &Tokens| {
+        let selected = m.panel_bg.lerp_to_gamma(m.accent, 0.10);
+        serde_json::json!({
+            "accent.border": hex_a(m.accent, 0x99),
+            "accent.soft": hex_a(m.accent, 0x33),
+            "accent.solid": hex(m.accent),
+            "accent.text": hex(m.accent_hover),
+            "caption.close_hover": "#c42b1c",
+            "caption.close_text": "#ffffff",
+            "line.border": hex(m.separator),
+            "line.control_edge": hex(m.field_border),
+            "line.divider": hex(m.app_bg),
+            "state.hover": hex(m.hover),
+            "state.pressed": hex(m.pressed),
+            "state.selected": hex(selected),
+            "surface.background": hex(m.panel_bg),
+            "surface.canvas": hex(m.app_bg),
+            "surface.chrome": hex(m.header_bg),
+            "surface.panel": hex(m.panel_bg),
+            "surface.sunken": hex(m.field_bg),
+            "text.faint": hex(m.text_faint),
+            "text.muted": hex(m.tab_text),
+            "text.normal": hex(m.tab_text_active),
+            "text.on_accent": "#ffffff"
+        })
+    };
+    let dark_tokens = if t.kind.is_light() { Tokens::for_kind(ThemeKind::Dark) } else { *t };
+    let light_tokens = if t.kind.is_light() { *t } else { Tokens::for_kind(ThemeKind::Light) };
+    let doc = serde_json::json!({
+        "schema": "craft-design-theme",
+        "schema_version": 1,
+        "id": "effectcraft.classic",
+        "name": "EffectCraft Classic",
+        "version": 1,
+        "variants": "both",
+        "contrast_intent": "standard",
+        "seeds": {
+            "accent": hex(t.accent),
+            "neutral": hex(t.panel_bg),
+            "status": {
+                "bad": hex(t.danger),
+                "good": hex(t.cache_green),
+                "info": hex(t.accent),
+                "warn": hex(t.warning)
+            }
+        },
+        "shape": {
+            "edge": "flat",
+            "radius": {
+                "button": 4.0,
+                "control": 4.0,
+                "panel": 6.0,
+                "surface": 6.0,
+                "window": 8.0
+            }
+        },
+        "light": mode_map(&light_tokens),
+        "dark": mode_map(&dark_tokens)
+    });
+    let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+    craft_theme::format::parse(&bytes).map(|file| file.theme).map_err(|errs| errs.0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
+}
+
+#[cfg(test)]
+mod craft_theme_tests {
+    use super::*;
+
+    #[test]
+    fn craft_theme_def_parses_cleanly_for_all_modes() {
+        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+            let t = Tokens::for_kind(kind);
+            let def = build_craft_theme_def(&t).unwrap_or_else(|e| panic!("{kind:?} failed: {e}"));
+            assert_eq!(def.id.as_str(), "effectcraft.classic");
+        }
+    }
+
+    #[test]
+    fn craft_theme_tracks_brightness_below_artcraft_default() {
+        let mut p = effectcraft_engine::prefs::Prefs::default();
+        p.appearance.brightness = -1.0;
+        let t = Tokens::from_prefs(&p, ThemeKind::Dark);
+        let def = build_craft_theme_def(&t).expect("classic theme parses");
+        let resolved = craft_theme::resolve(
+            &def,
+            craft_theme::Appearance {
+                mode: craft_theme::Mode::Dark,
+                contrast: craft_theme::Contrast::Standard,
+                size: craft_theme::Size::default(),
+                text_size: craft_theme::TextSize::default(),
+                reduced_motion: false,
+            },
+            None,
+        );
+        let border = resolved.tokens.color.line.border;
+        let panel = resolved.tokens.color.surface.panel;
+        let raised = resolved.tokens.color.surface.raised;
+        assert!(border.0[0] < 0x42, "expected darkened border, got {border:?}");
+        assert!(panel.0[0] < 0x53, "expected darkened panel surface, got {panel:?}");
+        assert!(raised.0[0] < 0x5e, "expected darkened raised surface, got {raised:?}");
+        eprintln!("resolved border={border:?} panel={panel:?} raised={raised:?} chrome={:?}", resolved.tokens.color.surface.chrome);
+    }
+}
