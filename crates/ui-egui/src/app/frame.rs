@@ -340,6 +340,10 @@ impl EffectcraftApp {
             self.session.poll_render();
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if self.session.layer_proxy_job.is_some() {
+            self.session.poll_layer_proxy();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if self.session.track_job.is_some() {
             self.session.poll_track();
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -666,7 +670,7 @@ impl EffectcraftApp {
         if self.ui.show_menu_bar {
             let mb = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), 24.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mb));
-            child.painter().rect_filled(mb, 0.0, t.header_bg);
+            crate::theme::gradient_rect(child.painter(), mb, t.grad_top(t.header_bg), t.header_bg);
             menus::menu_bar(self, &mut child);
             top = mb.max.y;
         }

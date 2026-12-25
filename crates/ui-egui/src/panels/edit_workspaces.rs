@@ -94,7 +94,7 @@ fn drop_target_for_y(y: f32, row_rects: &[Rect], bar_count: usize, overflow_head
     (total, false, line_y)
 }
 
-fn draw_workspace_list(app: &mut EffectcraftApp, ui: &mut egui::Ui, draft: &mut Draft, t: &Tokens) {
+fn draw_workspace_list(app: &mut EffectcraftApp, ui: &mut egui::Ui, draft: &mut Draft, max_height: f32, t: &Tokens) {
     let total = draft.order.len();
     let bar_count = draft.bar_count;
     let mut row_rects = Vec::with_capacity(total);
@@ -102,7 +102,7 @@ fn draw_workspace_list(app: &mut EffectcraftApp, ui: &mut egui::Ui, draft: &mut 
     let mut empty_overflow = None;
     let mut list_x = ui.available_rect_before_wrap().x_range();
 
-    ScrollArea::vertical().id_salt("edit-workspaces-list").max_height(220.0).show(ui, |ui| {
+    ScrollArea::vertical().id_salt("edit-workspaces-list").max_height(max_height).show(ui, |ui| {
         list_x = ui.available_rect_before_wrap().x_range();
         ui.label(RichText::new(tr("Bar")).font(Tokens::semibold(11.5)).color(t.text_dim));
         for idx in 0..total {
@@ -233,12 +233,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         cancel = true;
     }
 
-    super::dialogs::modal(ctx, "Edit Workspaces", vec2(480.0, 460.0), t, |ui| {
+    super::dialogs::modal_fit(ctx, "Edit Workspaces", vec2(480.0, 476.0), t, |ui, body_h| {
         ui.label(RichText::new(tr("Workspace Order")).font(Tokens::semibold(12.5)).color(t.text));
         ui.label(RichText::new(tr("Drag items or use the buttons to reorder; top items appear in the bar.")).color(t.text_dim).size(11.0));
         ui.add_space(6.0);
 
-        draw_workspace_list(app, ui, &mut draft, t);
+        let list_max_h = (body_h - 210.0).clamp(80.0, 260.0);
+        draw_workspace_list(app, ui, &mut draft, list_max_h, t);
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -313,8 +314,16 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 delete_req = Some(sel_name.clone());
             }
         });
+        let hint_h = ui.text_style_height(&egui::TextStyle::Small).max(16.0);
+        let (hint_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), hint_h), Sense::hover());
         if is_builtin {
-            ui.label(RichText::new(tr("Built-in workspaces cannot be renamed or deleted.")).color(t.text_dim).size(11.0));
+            ui.painter().text(
+                hint_rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                tr("Built-in workspaces cannot be renamed or deleted."),
+                Tokens::ui(11.0),
+                t.text_dim,
+            );
         }
 
         ui.add_space(12.0);

@@ -23,7 +23,7 @@ use effectcraft_engine::viewer as vw;
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let p = ui.painter().clone();
-    p.rect_filled(rect, 0.0, t.header_bg);
+    crate::theme::gradient_rect(&p, rect, t.grad_top(t.header_bg), t.header_bg);
     p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.app_bg));
     let mut bar = rect;
     bar.min.x += if app.integrated_titlebar && !app.ui.show_menu_bar { 80.0 } else { 10.0 };

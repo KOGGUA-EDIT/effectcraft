@@ -112,6 +112,22 @@ pub struct Tokens {
     pub panel_gradients: bool,
 }
 
+/// A vertical gradient fill (`top` → `bottom`) over `rect`.
+pub fn gradient_rect(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
+    if top == bottom {
+        painter.rect_filled(rect, 0.0, bottom);
+        return;
+    }
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), top);
+    m.colored_vertex(rect.right_top(), top);
+    m.colored_vertex(rect.right_bottom(), bottom);
+    m.colored_vertex(rect.left_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(m));
+}
+
 /// WCAG 2 relative luminance of an opaque sRGB colour (alpha is ignored).
 pub fn relative_luminance(c: Color32) -> f32 {
     let f = |v: u8| {
@@ -128,6 +144,15 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 }
 
 impl Tokens {
+    /// The gradient top colour for a fill (a subtle top highlight), or `c` when gradients are off.
+    pub fn grad_top(&self, c: Color32) -> Color32 {
+        if !self.panel_gradients {
+            return c;
+        }
+        let lift = if self.kind.is_light() { 0.12 } else { 0.055 };
+        c.lerp_to_gamma(Color32::WHITE, lift)
+    }
+
     /// The tokens a property's value fields use (#1306): with an expression driving the property
     /// (`expression`, [`Property::has_expression`]) its values show in the expression colour, red
     /// as in After Effects, hovered and dragged too; otherwise these tokens. For the values only:
@@ -1086,5 +1111,18 @@ mod craft_theme_tests {
         assert!(panel.0[0] < 0x53, "expected darkened panel surface, got {panel:?}");
         assert!(raised.0[0] < 0x5e, "expected darkened raised surface, got {raised:?}");
         eprintln!("resolved border={border:?} panel={panel:?} raised={raised:?} chrome={:?}", resolved.tokens.color.surface.chrome);
+    }
+
+    #[test]
+    fn panel_gradients_toggle_controls_grad_top() {
+        let mut p = effectcraft_engine::prefs::Prefs::default();
+        let on = Tokens::from_prefs(&p, ThemeKind::Dark);
+        assert!(on.panel_gradients);
+        assert_ne!(on.grad_top(on.header_bg), on.header_bg);
+
+        p.appearance.panel_gradients = false;
+        let off = Tokens::from_prefs(&p, ThemeKind::Dark);
+        assert!(!off.panel_gradients);
+        assert_eq!(off.grad_top(off.header_bg), off.header_bg);
     }
 }

@@ -1075,7 +1075,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let border = if active { t.accent } else { t.separator };
         p.rect_filled(r, 3.0, bg);
         p.rect_stroke(r, 3.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, label, Tokens::ui(11.5), if active { t.text } else { t.text_dim });
+        let tp = p.with_clip_rect(r.shrink2(vec2(3.0, 0.0)));
+        tp.text(r.center(), Align2::CENTER_CENTER, label, Tokens::ui(11.5), if active { t.text } else { t.text_dim });
         if resp.clicked()
             && let Some(cfg) = rt.config.as_mut()
         {

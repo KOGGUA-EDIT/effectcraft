@@ -372,7 +372,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let open = !app.ui.fx_closed.contains(&g.uid);
         let selected = app.session.state.selected_props.iter().any(|(l, u)| *l == layer.id && *u == g.uid);
         let active = effect_active(g, layer.id, &app.session.state.selected_props);
-        bp.rect_filled(r, 0.0, if active { t.fx_header_active } else { t.fx_header });
+        let base = if active { t.fx_header_active } else { t.fx_header };
+        crate::theme::gradient_rect(&bp, r, t.grad_top(base), base);
         // The effect's colour label (26.5): a bar on the header's left edge.
         if let Some(lab) = g.label.filter(|l| *l != effectcraft_engine::color::Label::None) {
             let [lr, lg, lb] = app.session.prefs.label_rgb(lab);
