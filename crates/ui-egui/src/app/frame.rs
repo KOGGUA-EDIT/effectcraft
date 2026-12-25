@@ -342,7 +342,7 @@ impl EffectcraftApp {
         }
         if self.session.layer_proxy_job.is_some() {
             self.session.poll_layer_proxy();
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         if self.session.track_job.is_some() {
             self.session.poll_track();

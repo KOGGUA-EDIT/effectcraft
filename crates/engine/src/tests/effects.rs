@@ -1586,6 +1586,8 @@ fn register_helper_plugin(id: &str) {
         version: "2".into(),
         author: String::new(),
         description: String::new(),
+        overlay: false,
+        margin: 0,
         params: serde_json::from_value(params).unwrap(),
     };
     register_plugin(std::sync::Arc::new(Helper(m))).unwrap();

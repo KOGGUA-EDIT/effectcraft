@@ -47,6 +47,8 @@ fn manifest() -> PluginManifest {
         version: "2".into(),
         author: String::new(),
         description: String::new(),
+        overlay: false,
+        margin: 0,
         params,
     }
 }
