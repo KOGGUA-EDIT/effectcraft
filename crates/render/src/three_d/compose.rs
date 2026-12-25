@@ -522,6 +522,11 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
     if run.is_empty() {
         return;
     }
+    // Unified Blender 3D comps (strictly gated on Renderer::Blender3D).
+    if super::blender::active(r, ctx) {
+        super::blender::draw_run(r, ctx, run, canvas);
+        return;
+    }
     // Advanced 3D comps: meshes, physically based lights, shadow maps (a collapsed precomp's
     // layers use the renderer of the comp they collapse into).
     if super::adv::active(r, ctx) {
@@ -901,7 +906,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     if run.is_empty() || run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe) {
         return None;
     }
-    if super::adv::active(r, ctx) {
+    if super::blender::active(r, ctx) || super::adv::active(r, ctx) {
         return None;
     }
     // Depth of field is left to the accelerator (its blur runs where the planes are drawn).

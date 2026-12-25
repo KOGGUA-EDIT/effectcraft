@@ -25,6 +25,9 @@ serde_json = { workspace = true }
 effectcraft-plugin = { workspace = true, features = ["wasm"] }
 # External effect helpers: separate processes, so their native code can't take the app down.
 effectcraft-helper-host = { workspace = true }
+# Read back uncompressed OpenEXR frames from the native Blender 3D bridge.
+exr = { workspace = true }
+effectcraft-model = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

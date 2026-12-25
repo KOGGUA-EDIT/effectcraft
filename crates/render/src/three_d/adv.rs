@@ -222,7 +222,7 @@ pub(crate) fn render_layers(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer], out:
 /// those go through `draw_run`'s 2D path; environment backgrounds draw their sky first). `None`
 /// when the comp isn't Advanced 3D.
 pub(crate) fn prepare_run<'p, 'a>(r: &'p Renderer<'a>, ctx: &'p EvalCtx<'a>, run: &'p [&'p Layer], out: (u32, u32)) -> Option<Prepared<'p, 'a>> {
-    if !active(r, ctx) || run.iter().any(|l| l.environment_background || needs_2d_composite(ctx, l)) {
+    if super::blender::active(r, ctx) || !active(r, ctx) || run.iter().any(|l| l.environment_background || needs_2d_composite(ctx, l)) {
         return None;
     }
     Some(Prepared::new(r, ctx, run, out))
@@ -289,7 +289,7 @@ impl<'p, 'a> SplitRun<'p, 'a> {
 /// the comp isn't Advanced 3D, a layer is an environment background, or no layer needs it:
 /// `prepare_run` then covers the run).
 pub(crate) fn split_run<'p, 'a>(r: &'p Renderer<'a>, ctx: &'p EvalCtx<'a>, run: &'p [&'p Layer], out: (u32, u32)) -> Option<SplitRun<'p, 'a>> {
-    if !active(r, ctx) || run.iter().any(|l| l.environment_background) || !run.iter().any(|l| needs_2d_composite(ctx, l)) {
+    if super::blender::active(r, ctx) || !active(r, ctx) || run.iter().any(|l| l.environment_background) || !run.iter().any(|l| needs_2d_composite(ctx, l)) {
         return None;
     }
     let (special, plain): (Vec<&Layer>, Vec<&Layer>) = run.iter().copied().partition(|l| needs_2d_composite(ctx, l));

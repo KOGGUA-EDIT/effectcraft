@@ -10,6 +10,8 @@ pub enum FootageKind {
     Audio,
     /// A 3D model (glTF 2.0 / OBJ), placed as a model layer.
     Model,
+    /// A Blender scene (`.blend`), unified with the comp's 3D space by the Blender 3D renderer.
+    Blender,
     /// A data file (JSON, CSV, TSV) for data-driven animation: read by expressions through
     /// `footage(name).sourceData` / `sourceText` / `dataValue`; it has no pixels.
     Data,

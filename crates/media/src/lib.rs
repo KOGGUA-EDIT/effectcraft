@@ -136,10 +136,14 @@ pub use effectcraft_project::VIDEO_EXTENSIONS;
 /// File extensions recognised as 3D models (Advanced 3D model layers).
 pub const MODEL_EXTENSIONS: &[&str] = &["gltf", "glb", "obj", "stl", "fbx"];
 
+/// File extensions recognised as Blender scenes (unified Blender 3D layers).
+pub const BLENDER_EXTENSIONS: &[&str] = &["blend"];
+
 /// Whether `path` has an extension we can import.
 pub fn is_importable(path: &std::path::Path) -> bool {
     let ext = ext_of(path);
     MODEL_EXTENSIONS.contains(&ext.as_str())
+        || BLENDER_EXTENSIONS.contains(&ext.as_str())
         || STILL_EXTENSIONS.contains(&ext.as_str())
         || AUDIO_EXTENSIONS.contains(&ext.as_str())
         || VIDEO_EXTENSIONS.contains(&ext.as_str())

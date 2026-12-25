@@ -353,7 +353,12 @@ pub fn pages() -> Vec<Page> {
             id: "3d",
             title: "3D",
             items: vec![
-                s("threeD.defaultRenderer", "Default 3D Renderer", Kind::Choice(&[("Classic 3D", "classic"), ("Advanced 3D", "advanced")]), true),
+                s(
+                    "threeD.defaultRenderer",
+                    "Default 3D Renderer",
+                    Kind::Choice(&[("Classic 3D", "classic"), ("Advanced 3D", "advanced"), ("Blender 3D", "blender")]),
+                    true,
+                ),
                 s("threeD.showReferenceAxes", "Show 3D Reference Axes", B, true),
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),

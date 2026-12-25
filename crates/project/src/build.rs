@@ -851,6 +851,20 @@ pub fn model_material_options(ids: &mut Ids, primitive: bool) -> PropGroup {
     g
 }
 
+/// Blender Scene Options of a `LayerSource::Blender` layer.
+pub fn blender_options(ids: &mut Ids) -> PropGroup {
+    ids.group("blenderOptions", "Blender Options")
+        .with(ids.prop("unitScale", "Unit Scale", Value::Scalar(0.01)).with_ui(slider(0.000_001, 1000.0, 0.001, 1.0, 4)))
+        .with(ids.prop("renderEngine", "Render Engine", Value::Enum(0)).with_ui(popup(&["EEVEE", "Cycles"])))
+        .with(ids.prop("samples", "Samples", Value::Scalar(16.0)).with_ui(slider(1.0, 4096.0, 1.0, 128.0, 0)))
+        .with(ids.prop("sceneName", "Scene", Value::Str(String::new())).with_ui(ParamUi::Text))
+        .with(ids.prop("collection", "Collection", Value::Str(String::new())).with_ui(ParamUi::Text))
+        .with(ids.prop("syncEcLayers", "Sync EffectCraft Layers", Value::Bool(true)).with_ui(ParamUi::Checkbox))
+        .with(ids.prop("syncEcLights", "Sync EffectCraft Lights", Value::Bool(true)).with_ui(ParamUi::Checkbox))
+        .with(ids.prop("ambientOcclusion", "Ambient Occlusion", Value::Bool(true)).with_ui(ParamUi::Checkbox))
+        .with(ids.prop("aoDistance", "AO Distance", Value::Scalar(1.5)).with_ui(slider(0.05, 20.0, 0.1, 5.0, 2)))
+}
+
 /// Geometry Options of an imported model layer: model units → pixels, and the animation clip
 /// played along layer time.
 pub fn model_geometry_options(ids: &mut Ids, unit_scale: f64, clips: &[String]) -> PropGroup {
@@ -916,7 +930,7 @@ pub fn default_label(src: &LayerSource, project: &Project) -> Label {
         LayerSource::Shape => Label::Blue,
         LayerSource::Null => Label::Red,
         LayerSource::Camera | LayerSource::Light { .. } => Label::Pink,
-        LayerSource::Model { .. } | LayerSource::Primitive { .. } => Label::Aqua,
+        LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } => Label::Aqua,
     }
 }
 
@@ -933,7 +947,8 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         | LayerSource::Camera
         | LayerSource::Light { .. }
         | LayerSource::Model { .. }
-        | LayerSource::Primitive { .. } => [0.0, 0.0],
+        | LayerSource::Primitive { .. }
+        | LayerSource::Blender { .. } => [0.0, 0.0],
         LayerSource::Null => [50.0, 50.0],
         _ => [w / 2.0, h / 2.0],
     };
@@ -947,8 +962,8 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         }
         _ => {}
     }
-    if source.is_model() {
-        // Model layers have no masks or effects (as in After Effects).
+    if source.is_model() || source.is_blender() {
+        // Model and Blender scene layers have no masks or effects (apply effects via adjustment layers or precomps).
     } else if source.is_av() {
         root.children.push(masks(&mut ids).into());
         root.children.push(effects(&mut ids).into());
@@ -998,6 +1013,9 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
                 root.children.push(model_geometry_options(&mut ids, 1.0, &[]).into());
                 root.children.push(model_material_options(&mut ids, false).into());
             }
+            LayerSource::Blender { .. } => {
+                root.children.push(blender_options(&mut ids).into());
+            }
             _ if source.is_av() => root.children.push(material_options(&mut ids).into()),
             _ => {}
         }
@@ -1023,7 +1041,7 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
     } else {
         crate::AutoOrient::Off
     };
-    let switches = Switches { three_d: source.is_model(), ..Switches::default() };
+    let switches = Switches { three_d: source.is_model() || source.is_blender(), ..Switches::default() };
     Layer {
         id,
         name: comp.unique_layer_name(name),

@@ -86,12 +86,20 @@ pub enum LayerSource {
     Primitive {
         kind: PrimitiveKind,
     },
+    /// A Blender scene (a footage item of kind [`FootageKind::Blender`]; Blender 3D).
+    Blender {
+        item: ItemId,
+    },
 }
 
 impl LayerSource {
     pub fn item(&self) -> Option<ItemId> {
         match self {
-            LayerSource::Footage { item } | LayerSource::Comp { item } | LayerSource::Solid { item } | LayerSource::Model { item } => Some(*item),
+            LayerSource::Footage { item }
+            | LayerSource::Comp { item }
+            | LayerSource::Solid { item }
+            | LayerSource::Model { item }
+            | LayerSource::Blender { item } => Some(*item),
             _ => None,
         }
     }
@@ -107,6 +115,7 @@ impl LayerSource {
             LayerSource::Light { .. } => "Light",
             LayerSource::Model { .. } => "3D Model",
             LayerSource::Primitive { .. } => "3D Primitive",
+            LayerSource::Blender { .. } => "Blender 3D",
         }
     }
     /// Layers with pixels (cameras, lights and nulls have none).
@@ -116,6 +125,10 @@ impl LayerSource {
     /// A 3D model or primitive layer (meshes; drawn by the Advanced 3D renderer).
     pub fn is_model(&self) -> bool {
         matches!(self, LayerSource::Model { .. } | LayerSource::Primitive { .. })
+    }
+    /// A Blender scene layer (rendered in the unified Blender 3D space).
+    pub fn is_blender(&self) -> bool {
+        matches!(self, LayerSource::Blender { .. })
     }
 }
 

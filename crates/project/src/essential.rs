@@ -830,9 +830,11 @@ fn offset_layer(l: &mut Layer, o: u64) {
         tm.layer = LayerId(tm.layer.0.saturating_add(o));
     }
     match &mut l.source {
-        LayerSource::Footage { item } | LayerSource::Comp { item } | LayerSource::Solid { item } | LayerSource::Model { item } => {
-            *item = ItemId(item.0.saturating_add(o))
-        }
+        LayerSource::Footage { item }
+        | LayerSource::Comp { item }
+        | LayerSource::Solid { item }
+        | LayerSource::Model { item }
+        | LayerSource::Blender { item } => *item = ItemId(item.0.saturating_add(o)),
         _ => {}
     }
     fn group(g: &mut PropGroup, o: u64, essential_parent: bool) {

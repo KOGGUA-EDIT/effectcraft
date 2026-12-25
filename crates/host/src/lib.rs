@@ -13,6 +13,8 @@ use effectcraft_project::Footage;
 pub use effectcraft_script as script;
 
 pub mod app_dirs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod blender;
 
 struct MediaImporter;
 
@@ -179,7 +181,7 @@ pub fn session() -> Session {
         // The desktop app, the CLI and the MCP server share installed Roto Brush models.
         models_dir: config_dir().map(|d| d.join("models")),
         exporter: Some(Arc::new(FileExporter::default())),
-        footage: Arc::new(effectcraft_media::MediaPool::new()),
+        footage: default_footage(),
         importer: Some(Arc::new(MediaImporter)),
         expr: Some(Arc::new(effectcraft_expr::Expressions)),
         expr_check: Some(effectcraft_expr::check_syntax),
@@ -221,6 +223,16 @@ pub fn headless_session() -> Session {
 fn installed_memory_budget() -> Option<usize> {
     let memory = effectcraft_engine::sysinfo::memory()?;
     Some(effectcraft_engine::prefs::Prefs::default().memory_budget(Some(memory), false).bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_footage() -> Arc<dyn effectcraft_engine::render::FootageSource> {
+    Arc::new(blender::HostFootage::new(effectcraft_media::MediaPool::new()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_footage() -> Arc<dyn effectcraft_engine::render::FootageSource> {
+    Arc::new(effectcraft_media::MediaPool::new())
 }
 
 /// External effect helpers run as child processes: native builds only.

@@ -673,7 +673,7 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
                 let label = match footage.kind {
                     FootageKind::Still | FootageKind::Sequence => Label::Lavender,
                     FootageKind::Audio => Label::SeaFoam,
-                    FootageKind::Video | FootageKind::Model => Label::Aqua,
+                    FootageKind::Video | FootageKind::Model | FootageKind::Blender => Label::Aqua,
                     FootageKind::Data => Label::Sandstone,
                 };
                 let id = proj.add_item(&name, label, None, ItemKind::Footage(footage));

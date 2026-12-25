@@ -444,6 +444,7 @@ fn kind_name(k: FootageKind) -> &'static str {
         FootageKind::Sequence => "sequence",
         FootageKind::Audio => "audio",
         FootageKind::Model => "model",
+        FootageKind::Blender => "blender",
         FootageKind::Data => "data",
     }
 }

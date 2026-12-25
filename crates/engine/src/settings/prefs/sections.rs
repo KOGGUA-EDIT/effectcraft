@@ -265,7 +265,7 @@ page!(Video {
 });
 
 page!(ThreeD {
-    /// Default 3D renderer for new compositions: `classic` or `advanced`.
+    /// Default 3D renderer for new compositions: `classic`, `advanced`, or `blender`.
     default_renderer: String = "classic".into(),
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
