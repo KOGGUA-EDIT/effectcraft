@@ -13,7 +13,7 @@ use craft_ui::contract::{Bind, BodyCx, PlainData, Tracked};
 use craft_ui::docking::{DividerKind, DockConfig, DockEvent, DockPanels, DockSource, FloatSpace, PanelDocument, PanelSpec, PanelSpecs, SourceKind};
 use craft_ui::patterns::dock::{DockArea, DockAreaOutput, WindowFiles};
 use craft_ui::runtime::windows::ResizeEdge;
-use egui::{Rect, Sense, Stroke, StrokeKind, Ui, vec2};
+use egui::{Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::dock::{self, PanelKind, Permissions, Workspace, WorkspaceExt as _};
@@ -401,7 +401,16 @@ impl EffectcraftApp {
         let ime = NativeIme::new(&shown.layout().floating, &self.live_dock.windows, &self.unpublished_viewports);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("effectcraft-dock-area"));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
-        let mut panels = EffectPanels { app: &mut *self, tokens: t, locks: Vec::new(), menu: None, bodies: Vec::new(), ime, focused_windows: Vec::new() };
+        let mut panels = EffectPanels {
+            app: &mut *self,
+            tokens: t,
+            locks: Vec::new(),
+            menu: None,
+            bodies: Vec::new(),
+            ime,
+            focused_windows: Vec::new(),
+            header_strips: Vec::new(),
+        };
         let output = {
             let mut area = DockArea::new("Panels", Bind::given(Arc::clone(&shown)), &specs, &mut panels, dock_config());
             if let Some(panel) = maximized {
@@ -704,6 +713,9 @@ struct EffectPanels<'a> {
     ime: NativeIme,
     /// The native windows in which a widget had the keyboard after their last body.
     focused_windows: Vec<egui::ViewportId>,
+    /// Recorded header strip vertical bounds `(panel, viewport, top, bottom)` for painting
+    /// per-panel gradients and full-group focus outlines.
+    header_strips: Vec<(PanelKind, egui::ViewportId, f32, f32)>,
 }
 
 impl DockPanels<PanelKind> for EffectPanels<'_> {
@@ -718,6 +730,18 @@ impl DockPanels<PanelKind> for EffectPanels<'_> {
         let native = viewport != egui::ViewportId::ROOT && !ui.ctx().embed_viewports();
         if native && self.ime.begin_body(viewport) {
             panels::viewer_text::begin_ui(ui.ctx());
+        }
+        let strip_rect = self
+            .header_strips
+            .iter()
+            .rev()
+            .find(|(p, vp, _, _)| *p == *panel && *vp == viewport)
+            .map(|(_, _, top, _)| Rect::from_min_max(pos2(rect.left(), top.min(rect.top())), pos2(rect.right(), rect.top())))
+            .filter(|r| r.height() > 1.0 && r.width() > 1.0);
+        let layer_painter = ui.ctx().layer_painter(ui.layer_id());
+        if let Some(strip) = strip_rect.filter(|_| t.panel_gradients) {
+            let top_sheen = if t.kind.is_light() { egui::Color32::from_white_alpha(36) } else { egui::Color32::from_white_alpha(18) };
+            crate::theme::gradient_rect(&layer_painter, strip, top_sheen, egui::Color32::TRANSPARENT);
         }
         self.app.panel_body(ui, *panel, rect);
         if native && self.ime.publishes(viewport, panels::viewer_text::ime_recorded(ui.ctx())) {
@@ -738,13 +762,19 @@ impl DockPanels<PanelKind> for EffectPanels<'_> {
         ui.allocate_rect(rect, Sense::hover());
         // Painted after the body so child backgrounds cannot hide the focus outline.
         if self.app.ui.focused == *panel {
-            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, t.focus), StrokeKind::Inside);
+            if let Some(strip) = strip_rect {
+                layer_painter.rect_stroke(strip.union(rect), t.radius, Stroke::new(1.0, t.focus), StrokeKind::Inside);
+            } else {
+                ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, t.focus), StrokeKind::Inside);
+            }
         }
     }
 
     /// The viewer lock and the ≡ panel menu of the shown panel, before the tabs.
     fn group_header(&mut self, panels: &[PanelKind], active: usize, ui: &mut Ui, _: &mut BodyCx<'_>) {
         let Some(active) = panels.get(active).copied() else { return };
+        let header_rect = ui.max_rect();
+        self.header_strips.push((active, ui.ctx().viewport_id(), header_rect.top(), header_rect.bottom()));
         let t = self.tokens;
         let height = ui.available_height().max(18.0);
         if has_lock(active) {
