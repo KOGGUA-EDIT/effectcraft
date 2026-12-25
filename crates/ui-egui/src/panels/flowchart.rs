@@ -153,7 +153,11 @@ pub fn build(project: &Project, root: ItemId, opts: &FlowOptions) -> FlowGraph {
                     parent = lid;
                 }
                 let src = match l.source {
-                    LayerSource::Footage { item } | LayerSource::Comp { item } | LayerSource::Solid { item } | LayerSource::Model { item } => Some(item),
+                    LayerSource::Footage { item }
+                    | LayerSource::Comp { item }
+                    | LayerSource::Solid { item }
+                    | LayerSource::Model { item }
+                    | LayerSource::Blender { item } => Some(item),
                     _ => None,
                 };
                 if let Some(item) = src {

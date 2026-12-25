@@ -1057,9 +1057,13 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         // The comp's 3D renderer, as After Effects' Composition panel shows it: the menu switches
         // it through Composition Settings (undoable), and the automation label is the renderer.
         use effectcraft_engine::project::Renderer;
-        let renderers = [(Renderer::Classic3D, "Classic 3D", "classic3D"), (Renderer::Advanced3D, "Advanced 3D", "advanced3D")];
+        let renderers = [
+            (Renderer::Classic3D, "Classic 3D", "classic3D"),
+            (Renderer::Advanced3D, "Advanced 3D", "advanced3D"),
+            (Renderer::Blender3D, "Blender 3D", "blender3D"),
+        ];
         let current = renderers.iter().find(|(r, ..)| *r == comp.renderer).map_or("Classic 3D", |(_, label, _)| *label);
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(96.0, 20.0));
+        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(106.0, 20.0));
         let renderer_resp = widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d"));
         if renderer_resp.clicked() {
             toggle_popup(ui, "vw-3d-pop");

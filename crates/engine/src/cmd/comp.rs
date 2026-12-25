@@ -55,6 +55,7 @@ fn apply_settings(c: &mut Comp, p: &Value, start: Option<Tick>) -> Result<()> {
     match str_p(p, "renderer").map(str::to_ascii_lowercase).as_deref() {
         Some("classic3d" | "classic") => c.renderer = effectcraft_project::Renderer::Classic3D,
         Some("advanced3d" | "advanced") => c.renderer = effectcraft_project::Renderer::Advanced3D,
+        Some("blender3d" | "blender") => c.renderer = effectcraft_project::Renderer::Blender3D,
         _ => {}
     }
     if let Some(r) = rate_p(p) {
@@ -107,8 +108,10 @@ fn new_comp(s: &mut Session, p: &Value) -> Result<Value> {
     let rate = rate_p(p).unwrap_or(FrameRate::FPS_29_97);
     let mut c = Comp::new(1920, 1080, rate, rate.snap_nearest(Tick::from_seconds_f64(10.0)));
     // Settings ▸ 3D ▸ Default 3D Renderer.
-    if s.prefs.three_d.default_renderer == "advanced" {
-        c.renderer = effectcraft_project::Renderer::Advanced3D;
+    match s.prefs.three_d.default_renderer.as_str() {
+        "advanced" | "advanced3d" | "advanced3D" => c.renderer = effectcraft_project::Renderer::Advanced3D,
+        "blender" | "blender3d" | "blender3D" => c.renderer = effectcraft_project::Renderer::Blender3D,
+        _ => {}
     }
     apply_settings(&mut c, p, display_start(p, rate, "comp.new")?)?;
     let id = s.edit("New Composition", None, |proj, st| {

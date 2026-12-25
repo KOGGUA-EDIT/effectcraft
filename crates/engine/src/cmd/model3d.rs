@@ -39,11 +39,12 @@ pub(crate) fn sync_geometry_options(proj: &mut effectcraft_project::Project, cid
 }
 
 fn renderer_p(p: &Value, cmd: &str) -> Result<Renderer> {
-    let v = str_p(p, "renderer").or_else(|| str_p(p, "value")).ok_or_else(|| bad(cmd, "missing `renderer` (advanced3d|classic3d)"))?;
+    let v = str_p(p, "renderer").or_else(|| str_p(p, "value")).ok_or_else(|| bad(cmd, "missing `renderer` (classic3d|advanced3d|blender3d)"))?;
     match v.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
         "advanced3d" | "advanced" => Ok(Renderer::Advanced3D),
         "classic3d" | "classic" => Ok(Renderer::Classic3D),
-        _ => Err(bad(cmd, format!("renderer: advanced3d|classic3d, not `{v}`"))),
+        "blender3d" | "blender" => Ok(Renderer::Blender3D),
+        _ => Err(bad(cmd, format!("renderer: classic3d|advanced3d|blender3d, not `{v}`"))),
     }
 }
 
@@ -68,6 +69,9 @@ fn comp_renderer(s: &mut Session, p: &Value) -> Result<Value> {
             s.toast("Classic 3D doesn't light Environment light layers: they light with the Advanced 3D renderer");
         }
     }
+    if r != Renderer::Blender3D && s.project.comp(cid).is_some_and(|c| c.layers.iter().any(|l| l.source.is_blender())) {
+        s.toast("Classic 3D and Advanced 3D don't render Blender scene layers: they show with the Blender 3D renderer");
+    }
     Ok(json!({"renderer": renderer_id(r)}))
 }
 
@@ -75,7 +79,16 @@ fn renderer_id(r: Renderer) -> &'static str {
     match r {
         Renderer::Advanced3D => "advanced3d",
         Renderer::Classic3D => "classic3d",
+        Renderer::Blender3D => "blender3d",
     }
+}
+
+/// Adding a Blender scene layer switches the comp to the unified Blender 3D renderer.
+pub(crate) fn use_blender_3d(proj: &mut effectcraft_project::Project, cid: ItemId) -> Result<bool> {
+    let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+    let switched = c.renderer != Renderer::Blender3D;
+    c.renderer = Renderer::Blender3D;
+    Ok(switched)
 }
 
 /// Only the Advanced 3D renderer draws model and primitive layers, so adding one switches a
@@ -422,8 +435,57 @@ fn has_model_or_layers(s: &Session) -> std::result::Result<(), String> {
     has_layers(s)
 }
 
+/// New Blender 3D scene layer from a `.blend` footage item (`item`) or file (`path`, imported first).
+pub(crate) fn new_blender(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    let item = match (item_p(s, p, "item")?, str_p(p, "path")) {
+        (Some(item), _) => item,
+        (None, Some(path)) => {
+            let r = s.execute("file.import", json!({"paths": [path]}))?;
+            let id = r.get("items").and_then(|a| a.get(0)).and_then(Value::as_u64);
+            let err = r.get("errors").and_then(|e| e.get(0)).and_then(Value::as_str).unwrap_or("import failed").to_string();
+            ItemId(id.ok_or_else(|| bad("layer.newBlender", err))?)
+        }
+        _ => *s.state.project_selection.first().ok_or_else(|| bad("layer.newBlender", "missing `item` or `path`"))?,
+    };
+    let it = s.project.item(item).ok_or_else(|| bad("layer.newBlender", "no such item"))?.clone();
+    let ItemKind::Footage(f) = &it.kind else { return Err(bad("layer.newBlender", format!("`{}` is not a Blender scene", it.name))) };
+    if f.kind != FootageKind::Blender {
+        return Err(bad("layer.newBlender", format!("`{}` is not a Blender scene (.blend)", it.name)));
+    }
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
+    let name = str_p(p, "name").unwrap_or(&it.name).to_string();
+    let fr = comp.frame_rate;
+    let start = fr.snap_nearest(f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(Tick::ZERO));
+    let index = index_p(p, "layer.newBlender")?;
+    let position = position_p(p, "layer.newBlender")?;
+    let (id, switched) = s.edit("New Blender 3D Layer", None, |proj, st| {
+        let mut l = build::layer(proj, &comp, &name, LayerSource::Blender { item }, (comp.width, comp.height), None);
+        l.start_time = start;
+        l.in_point = start;
+        l.out_point = comp.duration.max(start + fr.frame_duration());
+        place(&mut l, position);
+        let id = insert_layer_at(proj, st, cid, l, index)?;
+        Ok((id, use_blender_3d(proj, cid)?))
+    })?;
+    if switched {
+        let cname = s.project.item(cid).map_or("the composition", |i| i.name.as_str()).to_string();
+        s.toast(format!("\"{cname}\" now uses the Blender 3D renderer"));
+    }
+    Ok(json!({"layer": id.0, "item": item.0, "blender3d": true}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "layer.newBlender",
+            "Blender 3D Scene Layer",
+            [],
+            None,
+            "{item?: id or name of a Blender scene footage item, path?: a .blend file to import, name?, time? (s), index? (1-based stack position), position? ([x, y] comp px)}; switches the comp to Blender 3D",
+            has_comp,
+            new_blender
+        ),
         cmd!(
             "layer.newModel",
             "3D Model Layer",

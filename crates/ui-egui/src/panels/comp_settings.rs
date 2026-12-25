@@ -5,7 +5,7 @@
 use crate::i18n::{tr, tr_args};
 use crate::icons::Icon;
 use effectcraft_engine::prefs::CompPreset;
-use effectcraft_engine::project::Resolution;
+use effectcraft_engine::project::{Renderer, Resolution};
 use effectcraft_engine::time::{FrameRate, Tick, format_timecode_frames};
 use egui::{Color32, vec2};
 use serde_json::json;
@@ -94,7 +94,7 @@ pub struct CompDraft {
     pub adaptive_limit: u32,
     pub preserve_frame_rate: bool,
     pub preserve_resolution: bool,
-    pub advanced_3d: bool,
+    pub renderer: Renderer,
     /// The comp's Resolution (the Composition panel's popup): saved with the project but no undo
     /// step, so OK sets it apart from `comp.new` / `comp.settings`.
     pub resolution: Resolution,
@@ -127,7 +127,7 @@ impl Default for CompDraft {
             adaptive_limit: 128,
             preserve_frame_rate: false,
             preserve_resolution: false,
-            advanced_3d: false,
+            renderer: Renderer::Classic3D,
             resolution: Resolution::Auto,
             tab: Tab::Basic,
             start_tc: None,
@@ -473,17 +473,27 @@ fn tab_body(
             });
         }
         Tab::Renderer => {
+            let label = |r: Renderer| match r {
+                Renderer::Classic3D => "Classic 3D",
+                Renderer::Advanced3D => "Advanced 3D",
+                Renderer::Blender3D => "Blender 3D",
+            };
             ui.horizontal(|ui| {
                 ui.label(tr("Renderer:"));
-                let r = egui::ComboBox::from_id_salt("comp-renderer").selected_text(tr(if d.advanced_3d { "Advanced 3D" } else { "Classic 3D" })).show_ui(
-                    ui,
-                    |ui| {
-                        ui.selectable_value(&mut d.advanced_3d, false, tr("Classic 3D"));
-                        ui.selectable_value(&mut d.advanced_3d, true, tr("Advanced 3D"));
-                    },
-                );
+                let r = egui::ComboBox::from_id_salt("comp-renderer").selected_text(tr(label(d.renderer))).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.renderer, Renderer::Classic3D, tr("Classic 3D"));
+                    ui.selectable_value(&mut d.renderer, Renderer::Advanced3D, tr("Advanced 3D"));
+                    ui.selectable_value(&mut d.renderer, Renderer::Blender3D, tr("Blender 3D"));
+                });
                 auto.add("dialog.comp.renderer", r.response.rect, "Renderer");
             });
+            ui.add_space(8.0);
+            let desc = match d.renderer {
+                Renderer::Classic3D => tr("Fast 2.5D layers, cameras, lights, and shadows."),
+                Renderer::Advanced3D => tr("3D models, primitives, extruded text/shapes, and environment lighting."),
+                Renderer::Blender3D => tr("Unified 3D space rendered by Blender (EEVEE / Cycles) with live link, true shadows, AO, and reflections."),
+            };
+            ui.label(egui::RichText::new(desc).color(t.text_dim));
         }
     }
 }
@@ -592,7 +602,11 @@ pub fn params(d: &CompDraft) -> serde_json::Value {
         "duration": d.duration, "startTime": d.start, "background": [d.bg[0], d.bg[1], d.bg[2]], "anchor": d.anchor,
         "shutterAngle": d.shutter_angle, "shutterPhase": d.shutter_phase, "motionBlurSamples": d.samples, "adaptiveSampleLimit": d.adaptive_limit,
         "preserveFrameRate": d.preserve_frame_rate, "preserveResolution": d.preserve_resolution,
-        "renderer": if d.advanced_3d { "advanced3D" } else { "classic3D" },
+        "renderer": match d.renderer {
+            Renderer::Classic3D => "classic3D",
+            Renderer::Advanced3D => "advanced3D",
+            Renderer::Blender3D => "blender3D",
+        },
     })
 }
 
@@ -638,5 +652,13 @@ mod tests {
         assert_eq!(aspect_label(1080.0, 1080.0), "1:1 (1.00)");
         assert_eq!(aspect_label(1080.0, 1350.0), "4:5 (0.80)");
         assert_eq!(aspect_label(720.0 * 0.9091, 480.0), "15:11 (1.36)");
+    }
+
+    #[test]
+    fn params_emits_each_three_d_renderer() {
+        for (renderer, expected) in [(Renderer::Classic3D, "classic3D"), (Renderer::Advanced3D, "advanced3D"), (Renderer::Blender3D, "blender3D")] {
+            let d = CompDraft { renderer, ..Default::default() };
+            assert_eq!(params(&d)["renderer"].as_str(), Some(expected));
+        }
     }
 }

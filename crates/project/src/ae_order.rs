@@ -90,7 +90,7 @@ pub fn ae_slots(source: &LayerSource) -> Option<&'static [AeSlot]> {
         LayerSource::Shape => Some(SHAPE),
         LayerSource::Camera => Some(CAMERA),
         LayerSource::Light { .. } => Some(LIGHT),
-        LayerSource::Model { .. } | LayerSource::Primitive { .. } => None,
+        LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } => None,
     }
 }
 

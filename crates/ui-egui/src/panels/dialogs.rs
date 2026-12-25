@@ -92,7 +92,15 @@ pub struct DialogState {
 
 pub fn open_new_comp(app: &mut EffectcraftApp) {
     let n = app.session.project.comps().count() + 1;
-    let last = app.dialog_state.last_new_comp.clone().unwrap_or_default();
+    let last = app.dialog_state.last_new_comp.clone().unwrap_or_else(|| {
+        use effectcraft_engine::project::Renderer;
+        let renderer = match app.session.prefs.three_d.default_renderer.as_str() {
+            "advanced" | "advanced3d" | "advanced3D" => Renderer::Advanced3D,
+            "blender" | "blender3d" | "blender3D" => Renderer::Blender3D,
+            _ => Renderer::Classic3D,
+        };
+        CompDraft { renderer, ..Default::default() }
+    });
     let frames = app.session.project.settings.time_display == effectcraft_engine::project::TimeDisplayStyle::Frames;
     app.dialog_state.comp =
         CompDraft { name: format!("Comp {n}"), tab: super::comp_settings::Tab::Basic, start_tc: None, dur_tc: None, frames, preset_name: None, ..last };
@@ -124,7 +132,7 @@ pub fn open_comp_settings_for(app: &mut EffectcraftApp, cid: ItemId) -> Result<(
         adaptive_limit: c.motion_blur_adaptive_limit,
         preserve_frame_rate: c.preserve_frame_rate,
         preserve_resolution: c.preserve_resolution,
-        advanced_3d: c.renderer == effectcraft_engine::project::Renderer::Advanced3D,
+        renderer: c.renderer,
         resolution: c.resolution,
         frames: app.session.project.settings.time_display == effectcraft_engine::project::TimeDisplayStyle::Frames,
         ..Default::default()

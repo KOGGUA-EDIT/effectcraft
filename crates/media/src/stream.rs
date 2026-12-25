@@ -367,7 +367,7 @@ pub(crate) fn probe_source(path: &Path) -> Option<Result<MediaSource>> {
 #[cfg(any(unix, windows))]
 pub(crate) fn probe_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<Result<MediaSource>> {
     let ext = crate::ext_of(path);
-    if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
+    if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) || crate::BLENDER_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
     probe_reader(path, FileReader::open(path).ok()?, timing)

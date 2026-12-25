@@ -1779,7 +1779,9 @@ impl Inner {
                     + ((footage.page as i64) << 42);
                 Loc { key: key(&footage.path, l), media_t: None, float }
             }
-            FootageKind::Still | FootageKind::Sequence | FootageKind::Model | FootageKind::Data => Loc { key: key(&footage.path, 0), media_t: None, float },
+            FootageKind::Still | FootageKind::Sequence | FootageKind::Model | FootageKind::Blender | FootageKind::Data => {
+                Loc { key: key(&footage.path, 0), media_t: None, float }
+            }
             FootageKind::Video | FootageKind::Audio => {
                 let rate = footage.frame_rate;
                 let n = Self::frame_count(rate, footage.duration);

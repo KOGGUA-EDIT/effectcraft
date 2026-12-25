@@ -19,6 +19,7 @@ fn replacement_source(item: ItemId, it: &effectcraft_project::Item) -> Result<La
             Err(bad(CMD, "data files can't be layer sources; read them in expressions with footage(\"name\").sourceData"))
         }
         ItemKind::Footage(f) if f.kind == FootageKind::Model => Err(bad(CMD, "3D model items can't replace a 2D layer source; add them as 3D layers")),
+        ItemKind::Footage(f) if f.kind == FootageKind::Blender => Err(bad(CMD, "Blender scene items can't replace a 2D layer source; add them as 3D layers")),
         ItemKind::Footage(_) => Ok(LayerSource::Footage { item }),
         ItemKind::Solid(_) => Ok(LayerSource::Solid { item }),
         ItemKind::Folder => Err(bad(CMD, "folders can't be layer sources")),

@@ -563,6 +563,9 @@ fn new_project_template_and_default_renderer() {
     s.execute("prefs.set", json!({"key": "threeD.defaultRenderer", "value": "advanced"})).unwrap();
     s.execute("comp.new", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().renderer, effectcraft_project::Renderer::Advanced3D);
+    s.execute("prefs.set", json!({"key": "threeD.defaultRenderer", "value": "blender"})).unwrap();
+    s.execute("comp.new", json!({})).unwrap();
+    assert_eq!(s.active_comp().unwrap().renderer, effectcraft_project::Renderer::Blender3D);
     let _ = std::fs::remove_dir_all(d);
 }
 

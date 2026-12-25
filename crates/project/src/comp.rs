@@ -50,6 +50,7 @@ pub enum Renderer {
     #[default]
     Classic3D,
     Advanced3D,
+    Blender3D,
 }
 
 /// A composition's Resolution (the Composition panel's Resolution/Down Sample Factor popup, View ▸

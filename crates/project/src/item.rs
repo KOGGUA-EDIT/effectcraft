@@ -78,6 +78,7 @@ impl Item {
                 FootageKind::Sequence => "Image Sequence",
                 FootageKind::Audio => "Audio",
                 FootageKind::Model => "3D Model",
+                FootageKind::Blender => "Blender Scene",
                 FootageKind::Data => "Data",
             },
             ItemKind::Solid(_) => "Solid",

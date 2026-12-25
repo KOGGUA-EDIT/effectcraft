@@ -473,6 +473,7 @@ impl Text {
             LayerSource::Comp { item } => self.field("comp", item.0),
             LayerSource::Solid { item } => self.field("solid", item.0),
             LayerSource::Model { item } => self.field("model", item.0),
+            LayerSource::Blender { item } => self.field("blender", item.0),
             LayerSource::Text => self.word("text"),
             LayerSource::Shape => self.word("shape"),
             LayerSource::Null => self.word("null"),
@@ -564,6 +565,7 @@ impl Text {
                 FootageKind::Sequence => "sequence",
                 FootageKind::Audio => "audio",
                 FootageKind::Model => "model",
+                FootageKind::Blender => "blender",
                 FootageKind::Data => "data",
             },
         );

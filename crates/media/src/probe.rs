@@ -148,6 +148,13 @@ pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Re
         apply_movie_header(&mut f, crate::stream::movie_header(path).as_deref());
         return Ok(f);
     }
+    if crate::BLENDER_EXTENSIONS.contains(&ext_of(path).as_str()) {
+        use std::io::Read;
+        let mut head = [0u8; 12];
+        let mut f = std::fs::File::open(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
+        let n = f.read(&mut head).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
+        return probe_blender(&path.to_string_lossy(), &head[..n]);
+    }
     let bytes = crate::read_regular_file(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
     if crate::MODEL_EXTENSIONS.contains(&ext_of(path).as_str()) {
         return probe_model(&path.to_string_lossy(), &bytes, &side_file_reader(path));
@@ -194,6 +201,35 @@ pub fn probe_noting(path: impl AsRef<Path>) -> Result<(Footage, Option<String>)>
 /// Like [`probe_noting`] on the saved clock of an existing edit.
 pub fn probe_noting_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
     collect_left_out(|| probe_with_origin(path, mpeg_picture_clock))
+}
+
+/// Probe a Blender scene (`.blend`) from its leading header bytes (uncompressed `BLENDER`,
+/// zstd-compressed, or gzip-compressed).
+pub fn probe_blender(path: &str, head: &[u8]) -> Result<Footage> {
+    let ok = head.starts_with(b"BLENDER") || head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) || head.starts_with(&[0x1F, 0x8B]);
+    if !ok {
+        return Err(MediaError::Decode(format!("{path}: not a Blender .blend file")));
+    }
+    Ok(Footage {
+        path: path.to_string(),
+        kind: FootageKind::Blender,
+        width: 1920,
+        height: 1080,
+        pixel_aspect: 1.0,
+        frame_rate: DEFAULT_SEQUENCE_RATE,
+        native_rate: None,
+        duration: Tick::from_seconds_f64(10.0),
+        has_video: true,
+        has_audio: false,
+        alpha: AlphaMode::Straight,
+        premul_color: [0.0; 3],
+        loop_count: 1,
+        codec: "Blender Scene".into(),
+        missing: false,
+        sequence: Vec::new(),
+        color_profile: None,
+        ..Default::default()
+    })
 }
 
 /// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its
@@ -246,6 +282,9 @@ fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: boo
     }
     if let Some(f) = crate::layered::probe(path, &bytes)? {
         return Ok(f);
+    }
+    if crate::BLENDER_EXTENSIONS.contains(&ext_of(Path::new(path)).as_str()) {
+        return probe_blender(path, &bytes);
     }
     if crate::MODEL_EXTENSIONS.contains(&ext_of(Path::new(path)).as_str()) {
         return probe_model(path, &bytes, &|_| None);

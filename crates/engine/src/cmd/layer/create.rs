@@ -375,6 +375,15 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
         ItemKind::Footage(f) if f.kind == effectcraft_project::FootageKind::Data => {
             return Err(bad("layer.addItem", "data files can't be layers; read them in expressions with footage(\"name\").sourceData"));
         }
+        ItemKind::Footage(f) if f.kind == effectcraft_project::FootageKind::Blender => {
+            if in_p.is_some() || out_p.is_some() || anchor.is_some() {
+                return Err(bad("layer.addItem", "in, out and anchor aren't supported for Blender scenes"));
+            }
+            return crate::cmd::model3d::new_blender(
+                s,
+                &serde_json::json!({"comp": cid.0, "item": item.0, "time": f_p(p, "time"), "index": p.get("index"), "position": p.get("position")}),
+            );
+        }
         ItemKind::Footage(f) if f.kind == effectcraft_project::FootageKind::Model => {
             if in_p.is_some() || out_p.is_some() || anchor.is_some() {
                 return Err(bad("layer.addItem", "in, out and anchor aren't supported for 3D models"));

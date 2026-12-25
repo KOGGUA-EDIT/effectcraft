@@ -1417,6 +1417,13 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Background Color:", "背景颜色："),
     ("Blend Mode:", "混合模式："),
     ("Blending Mode", "混合模式"),
+    ("Blender 3D", "Blender 联动"),
+    ("Fast 2.5D layers, cameras, lights, and shadows.", "快速的 2.5D 图层、摄像机、灯光与阴影。"),
+    ("3D models, primitives, extruded text/shapes, and environment lighting.", "支持 3D 模型、几何体、挤出文字/形状与环境光照。"),
+    (
+        "Unified 3D space rendered by Blender (EEVEE / Cycles) with live link, true shadows, AO, and reflections.",
+        "由 Blender（EEVEE / Cycles）渲染的统一 3D 空间，支持实时联动、真实阴影、环境光遮蔽与反射。",
+    ),
     ("Blur", "模糊"),
     ("Blur Level", "模糊级别"),
     ("Boundary", "边界"),

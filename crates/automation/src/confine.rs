@@ -861,6 +861,9 @@ impl FootageSource for ConfinedFootage {
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         self.readable(footage) && self.inner.reads_rows(footage, t)
     }
+    fn blender_backend(&self) -> Option<&dyn effectcraft_engine::render::three_d::blender::BlenderBackend> {
+        self.inner.blender_backend()
+    }
     /// The frame as 8-bit levels, or `None` when the footage lies outside the allowed roots.
     fn frame8(
         &self,
