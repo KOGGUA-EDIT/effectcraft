@@ -69,13 +69,9 @@ print("SAVED_BLEND:", out_path)
 "#;
 
 fn find_blender() -> Option<String> {
-    if let Ok(p) = std::env::var("EFFECTCRAFT_BLENDER")
-        && !p.is_empty()
-    {
-        return Some(p);
-    }
-    let ok = Command::new("blender").arg("--version").output().ok()?.status.success();
-    ok.then(|| "blender".to_string())
+    let bin = effectcraft_host::blender::find_blender_executable()?;
+    let ok = Command::new(&bin).arg("--version").output().ok()?.status.success();
+    ok.then_some(bin)
 }
 
 fn create_test_blend(blender: &str, dir: &Path) -> PathBuf {

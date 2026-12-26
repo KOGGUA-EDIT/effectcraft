@@ -33,7 +33,7 @@
 | 19 | 经典软暗色主题（`effectcraft.classic`）、面板渐变开关与分组聚焦外框 | `ed30caf74`, `6ae6d73aa`, `def11f05f`, `33e9c9162` | 主题 / Dock | 低–中 | 已完成 |
 | 20 | 始终播放根合成音频（`audio.playRootCompAudio`）与偏移播放时钟 | `ed30caf74`, `6569e4c0f` | 音频 / 播放 | 中 | 已完成 |
 | 21 | 时间轴每层 Auto Proxy 自动代理开关、确认框与黄色斜条进度 | `fc4055ed5` | 代理 / 渲染 / UI | 高 | 已完成 |
-| 22 | 统一 Blender 3D 渲染器、双模式桥与严格渲染器隔离 | `5db7b470e`, `6a77865e4` | 3D 渲染 / 桥接 | 高 | 已完成（偏 Linux/Unix） |
+| 22 | 统一 Blender 3D 渲染器、双模式桥与严格渲染器隔离 | `5db7b470e`, `6a77865e4` | 3D 渲染 / 桥接 | 高 | 已完成（Linux/macOS/Windows） |
 | 23 | 合成视图底栏支持普通垂直滚轮横向滚动 | `388d62fae` | 合成视图 UI | 低 | 已完成 |
 | 24 | 默认列宽下 3D Scale 约束比例按钮保持在 pick whip 左侧 | `5729db43d` | 时间轴布局修复 | 低 | 已完成 |
 
@@ -167,10 +167,12 @@
   - 合成设置、偏好设置与合成视图底栏升级为三选一（`Classic 3D` / `Advanced 3D` / `Blender 3D`）。
   - **严格渲染器隔离**：仅在 `top_comp.renderer == Renderer::Blender3D` 时调用 Blender 后端；Classic 3D 与 Advanced 3D 合成即使存在 `.blend` 图层也不会启动 Blender。
   - **架构性质：外部桥接（非内嵌 Blender 本体）**：
-    - Live Link 模式：在已打开的 Blender 4.x/5.x GUI 中加载 `tools/blender-bridge/effectcraft_live_addon.py`，通过 Unix Domain Socket（默认 `/tmp/effectcraft-blender-live-<uid>.sock`，`EFFECTCRAFT_BLENDER_SOCKET` 可覆盖，不占用 9877 端口）实时渲染未保存场景。
-    - 常驻无头模式：按需解压并拉起本机 `blender --background --factory-startup --python ec_blender_worker.py`（`EFFECTCRAFT_BLENDER` 可指定路径），通过 stdin/stdout `@ec-bl <json>` 协议保持 `.blend` 场景常驻内存。
-    - 像素交换使用 `/dev/shm`（不可用时回退临时目录）：贴图写入 raw 预乘线性 RGBA f32，Blender 返回未压缩 16-bit half-float OpenEXR。
-  - 当前 `crates/host/src/blender.rs` 使用 `std::os::unix::net::UnixStream` 与 `/proc/self/status` 获取 uid，属于 Linux/Unix 方案。
+    - Live Link 模式：在已打开的 Blender 4.x/5.x GUI 中加载 `tools/blender-bridge/effectcraft_live_addon.py`（不占用 9877 端口）：
+      - Linux / macOS：Unix Domain Socket `/tmp/effectcraft-blender-live-<uid>.sock`（macOS 无 `/proc/self/status` 时通过 `UID` / `id -u` 获取 uid 并缓存）。
+      - Windows：带随机 `auth_token` 校验的 `127.0.0.1` loopback TCP，通过 `%TEMP%\effectcraft-blender-live.json` 自动发现。
+      - 任意平台均可通过 `EFFECTCRAFT_BLENDER_SOCKET` 覆盖（Unix socket 路径或 `tcp://127.0.0.1:<port>`）。
+    - 常驻无头模式：按需解压并拉起本机 `blender --background --factory-startup --python ec_blender_worker.py`（优先 `EFFECTCRAFT_BLENDER`，否则自动探测 `PATH`、macOS `/Applications/Blender.app/Contents/MacOS/Blender`、Windows `%ProgramFiles%\Blender Foundation\Blender*\blender.exe`），通过 stdin/stdout `@ec-bl <json>` 协议保持 `.blend` 场景常驻内存。
+    - 像素交换在 Linux 上优先使用 `/dev/shm`（macOS、Windows 或不可用时回退系统临时目录）：贴图写入 raw 预乘线性 RGBA f32，Blender 返回未压缩 16-bit half-float OpenEXR。
 - **文件**：48 个文件，核心为 `crates/host/src/blender.rs`、`crates/render/src/three_d/blender.rs`、`tools/blender-bridge/{ec_blender_core.py,ec_blender_worker.py,effectcraft_live_addon.py}`、`crates/host/tests/it/blender.rs`、`crates/media/src/probe.rs`、`crates/engine/src/cmd/model3d.rs`、`crates/ui-egui/src/panels/{comp_settings,viewer_tools,dialogs,flowchart,timeline}.rs` 等。
 
 ### 23. 合成视图底栏滚轮横向滚动（`388d62fae`）

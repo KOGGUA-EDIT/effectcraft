@@ -1,23 +1,34 @@
 //! Native dual-mode Blender 3D rendering backend.
 //!
-//! - **Live Link mode**: tries a dedicated Unix Domain Socket served by
+//! - **Live Link mode**: tries a dedicated local endpoint served by
 //!   `tools/blender-bridge/effectcraft_live_addon.py` inside an open, unsaved
-//!   Blender GUI session (never touches port 9877).
+//!   Blender GUI session (never touches port 9877):
+//!   - Linux / macOS: Unix Domain Socket at `/tmp/effectcraft-blender-live-<uid>.sock`
+//!   - Windows: authenticated `127.0.0.1` loopback TCP discovered via
+//!     `%TEMP%\effectcraft-blender-live.json`
+//!   - Override on any platform with `EFFECTCRAFT_BLENDER_SOCKET` (Unix socket
+//!     path on Unix, or `tcp://127.0.0.1:<port>` loopback endpoint).
 //! - **Resident headless mode**: lazily spawns a background Blender process
 //!   running `ec_blender_worker.py` and keeps the `.blend` scene hot in memory.
 //!
-//! Pixel interchange uses `/dev/shm` (falling back to `std::env::temp_dir()`):
+//! Pixel interchange uses `/dev/shm` on Linux (falling back to
+//! `std::env::temp_dir()` on macOS, Windows, or when `/dev/shm` is unavailable):
 //! EffectCraft card textures are written as raw premultiplied linear RGBA f32
 //! (cached by `(layer_id, content_hash)`), and Blender outputs uncompressed
 //! 16-bit half-float RGBA OpenEXR.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use effectcraft_engine::render::Image;
 use effectcraft_engine::render::three_d::blender::{BlenderBackend, BlenderEngine, BlenderSceneRequest};
@@ -28,37 +39,169 @@ const WORKER_MAIN_PY: &str = include_str!("../../../tools/blender-bridge/ec_blen
 const REPLY_PREFIX: &str = "@ec-bl ";
 
 fn shm_dir() -> PathBuf {
-    let p = Path::new("/dev/shm");
-    if p.is_dir() { p.to_path_buf() } else { std::env::temp_dir() }
-}
-
-fn socket_path() -> PathBuf {
-    if let Ok(custom) = std::env::var("EFFECTCRAFT_BLENDER_SOCKET")
-        && !custom.is_empty()
+    #[cfg(target_os = "linux")]
     {
-        return PathBuf::from(custom);
+        let p = Path::new("/dev/shm");
+        if p.is_dir() {
+            return p.to_path_buf();
+        }
     }
-    let uid = unsafe_free_uid();
-    PathBuf::from(format!("/tmp/effectcraft-blender-live-{uid}.sock"))
+    std::env::temp_dir()
 }
 
-fn unsafe_free_uid() -> u32 {
-    // Query effective uid safely via `/proc/self/status` (no unsafe code allowed in workspace).
-    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(first) = rest.split_whitespace().next()
-                && let Ok(id) = first.parse::<u32>()
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveEndpoint {
+    #[cfg(unix)]
+    Unix(PathBuf),
+    Tcp {
+        addr: SocketAddr,
+        token: Option<String>,
+    },
+}
+
+fn parse_loopback_tcp(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    let addr_str = trimmed.strip_prefix("tcp://").unwrap_or(trimmed);
+    let addr: SocketAddr = addr_str.parse().ok()?;
+    addr.ip().is_loopback().then_some(addr)
+}
+
+#[cfg(unix)]
+fn parse_uid_from_proc_status(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:")
+            && let Some(first) = rest.split_whitespace().next()
+            && let Ok(id) = first.parse::<u32>()
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    static UID: OnceLock<u32> = OnceLock::new();
+    *UID.get_or_init(|| {
+        if let Ok(raw) = std::env::var("UID")
+            && let Ok(id) = raw.trim().parse::<u32>()
+        {
+            return id;
+        }
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status")
+            && let Some(id) = parse_uid_from_proc_status(&text)
+        {
+            return id;
+        }
+        // macOS and other Unix platforms without `/proc/self/status`: query `id -u` safely.
+        if let Ok(out) = Command::new("id").arg("-u").output()
+            && out.status.success()
+            && let Ok(s) = std::str::from_utf8(&out.stdout)
+            && let Ok(id) = s.trim().parse::<u32>()
+        {
+            return id;
+        }
+        0
+    })
+}
+
+#[cfg(not(unix))]
+fn live_info_path() -> PathBuf {
+    std::env::temp_dir().join("effectcraft-blender-live.json")
+}
+
+#[cfg(any(not(unix), test))]
+fn read_live_info(path: &Path) -> Option<LiveEndpoint> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let host = val.get("host").and_then(Value::as_str).unwrap_or("127.0.0.1");
+    let port = val.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())?;
+    let addr = parse_loopback_tcp(&format!("{host}:{port}"))?;
+    let token = val.get("token").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    Some(LiveEndpoint::Tcp { addr, token })
+}
+
+fn live_endpoint() -> Option<LiveEndpoint> {
+    if let Ok(custom) = std::env::var("EFFECTCRAFT_BLENDER_SOCKET") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            if let Some(addr) = parse_loopback_tcp(trimmed) {
+                let token = std::env::var("EFFECTCRAFT_BLENDER_TOKEN").ok().filter(|s| !s.is_empty());
+                return Some(LiveEndpoint::Tcp { addr, token });
+            }
+            if trimmed.starts_with("tcp://") {
+                log::warn!("blender3d: refusing non-loopback or invalid EFFECTCRAFT_BLENDER_SOCKET={trimmed}");
+                return None;
+            }
+            #[cfg(unix)]
+            return Some(LiveEndpoint::Unix(PathBuf::from(trimmed)));
+            #[cfg(not(unix))]
             {
-                return id;
+                log::warn!("blender3d: Unix socket path is unsupported on this OS: {trimmed}");
+                return None;
             }
         }
     }
-    0
+    #[cfg(unix)]
+    {
+        Some(LiveEndpoint::Unix(PathBuf::from(format!("/tmp/effectcraft-blender-live-{}.sock", effective_uid()))))
+    }
+    #[cfg(not(unix))]
+    {
+        read_live_info(&live_info_path())
+    }
+}
+
+/// Resolve the Blender executable across Linux, macOS and Windows.
+pub fn find_blender_executable() -> Option<String> {
+    if let Ok(custom) = std::env::var("EFFECTCRAFT_BLENDER") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let path_bin = if cfg!(windows) { "blender.exe" } else { "blender" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(path_bin);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_bin = Path::new("/Applications/Blender.app/Contents/MacOS/Blender");
+        if app_bin.is_file() {
+            return Some(app_bin.to_string_lossy().into_owned());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut found = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(root) = std::env::var_os(env_key) {
+                let bf = PathBuf::from(root).join("Blender Foundation");
+                if let Ok(entries) = std::fs::read_dir(bf) {
+                    for entry in entries.flatten() {
+                        let exe = entry.path().join("blender.exe");
+                        if exe.is_file() {
+                            found.push((entry.file_name().to_string_lossy().into_owned(), exe));
+                        }
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, exe)) = found.into_iter().next() {
+            return Some(exe.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn blender_bin() -> String {
-    std::env::var("EFFECTCRAFT_BLENDER").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "blender".into())
+    find_blender_executable().unwrap_or_else(|| "blender".into())
 }
 
 struct Worker {
@@ -189,14 +332,7 @@ fn read_exr_rgba(path: &Path, expected_w: u32, expected_h: u32) -> Result<Image,
     }
 }
 
-fn try_live_socket(payload: &Value) -> Option<Value> {
-    let sock_path = socket_path();
-    if !sock_path.exists() {
-        return None;
-    }
-    let mut stream = UnixStream::connect(&sock_path).ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+fn exchange_live_json<S: std::io::Read + std::io::Write>(stream: &mut S, payload: &Value) -> Option<Value> {
     let mut bytes = serde_json::to_vec(payload).ok()?;
     bytes.push(b'\n');
     stream.write_all(&bytes).ok()?;
@@ -208,6 +344,38 @@ fn try_live_socket(payload: &Value) -> Option<Value> {
         return None;
     }
     serde_json::from_str(line.trim()).ok()
+}
+
+fn try_live_tcp(addr: SocketAddr, token: Option<&str>, payload: &Value) -> Option<Value> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    if let Some(tok) = token {
+        let mut with_token = payload.clone();
+        if let Some(obj) = with_token.as_object_mut() {
+            obj.insert("auth_token".into(), Value::String(tok.to_string()));
+        }
+        exchange_live_json(&mut stream, &with_token)
+    } else {
+        exchange_live_json(&mut stream, payload)
+    }
+}
+
+fn try_live_link(payload: &Value) -> Option<Value> {
+    let endpoint = live_endpoint()?;
+    match endpoint {
+        #[cfg(unix)]
+        LiveEndpoint::Unix(sock_path) => {
+            if !sock_path.exists() {
+                return None;
+            }
+            let mut stream = UnixStream::connect(&sock_path).ok()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            exchange_live_json(&mut stream, payload)
+        }
+        LiveEndpoint::Tcp { addr, token } => try_live_tcp(addr, token.as_deref(), payload),
+    }
 }
 
 impl BlenderBridge {
@@ -277,7 +445,7 @@ impl BlenderBridge {
             "out_path": out_path.to_string_lossy(),
         });
 
-        let reply = if let Some(live_reply) = try_live_socket(&payload) {
+        let reply = if let Some(live_reply) = try_live_link(&payload) {
             live_reply
         } else {
             if st.worker.is_none() {
@@ -488,5 +656,65 @@ impl effectcraft_engine::render::FootageSource for HostFootage {
     }
     fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
         self.pool.item_problem(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn parse_loopback_tcp_accepts_loopback_and_rejects_public() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(parse_loopback_tcp("127.0.0.1:19877"), Some("127.0.0.1:19877".parse()?));
+        assert_eq!(parse_loopback_tcp("tcp://127.0.0.1:19878"), Some("127.0.0.1:19878".parse()?));
+        assert_eq!(parse_loopback_tcp("tcp://[::1]:19879"), Some("[::1]:19879".parse()?));
+        assert_eq!(parse_loopback_tcp("0.0.0.0:19877"), None);
+        assert_eq!(parse_loopback_tcp("tcp://8.8.8.8:19877"), None);
+        assert_eq!(parse_loopback_tcp("/tmp/effectcraft.sock"), None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_uid_reads_proc_status_line() {
+        let sample = "Name:\teffectcraft\nState:\tR (running)\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_uid_from_proc_status(sample), Some(1000));
+        assert_eq!(parse_uid_from_proc_status("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn live_tcp_roundtrip_passes_auth_token() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let (mut conn, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            BufReader::new(&mut conn).read_line(&mut line).map_err(|e| e.to_string())?;
+            let req: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+            let ok = req.get("auth_token").and_then(Value::as_str) == Some("secret-tok");
+            let reply = json!({ "ok": ok, "echo": req.get("op") });
+            writeln!(conn, "{reply}").map_err(|e| e.to_string())?;
+            conn.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        });
+
+        let payload = json!({ "op": "ping" });
+        let reply = try_live_tcp(addr, Some("secret-tok"), &payload).ok_or("missing live tcp reply")?;
+        let server_res = server.join().map_err(|_| "server thread panicked")?;
+        server_res?;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["echo"], "ping");
+        Ok(())
+    }
+
+    #[test]
+    fn read_live_info_loads_loopback_endpoint_and_token() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("ec_bl_info_test_{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"host":"127.0.0.1","port":19881,"token":"abc"}"#)?;
+        let parsed = read_live_info(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parsed, Some(LiveEndpoint::Tcp { addr: "127.0.0.1:19881".parse()?, token: Some("abc".into()) }));
+        Ok(())
     }
 }
