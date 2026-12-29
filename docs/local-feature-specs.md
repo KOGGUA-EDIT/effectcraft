@@ -3,7 +3,7 @@
 > **核对基准**
 > - 当前分支：`local/effectcraft-m`（`Cargo.toml` 版本 `0.27.1`，远端目标分支：`KOGGUA-EDIT/effectcraft` 的 `effectcraft-m`）
 > - 上游共同祖先（merge-base）：`dfa38e928`（2026-12-23，`sonarcloud: analyse every main commit instead of superseding queued runs`）
-> - 对比范围：`dfa38e928..HEAD`（本分支相对上游领先 22 个提交，141 个文件变更；相对本地 `origin/main` `9cf323e00` 落后 75 个提交）
+> - 对比范围：`dfa38e928..HEAD`（本分支相对上游领先 26 个提交，236 个文件变更，含 +34,193 / -997 行）
 > - 本文件所有条目均基于实际 `git diff` 与代码检索核实；未接线或未包含在当前分支的旧条目单独列在文末。
 
 ---
@@ -36,6 +36,16 @@
 | 22 | 统一 Blender 3D 渲染器、双模式桥与严格渲染器隔离 | `5db7b470e`, `6a77865e4` | 3D 渲染 / 桥接 | 高 | 已完成（Linux/macOS/Windows） |
 | 23 | 合成视图底栏支持普通垂直滚轮横向滚动 | `388d62fae` | 合成视图 UI | 低 | 已完成 |
 | 24 | 默认列宽下 3D Scale 约束比例按钮保持在 pick whip 左侧 | `5729db43d` | 时间轴布局修复 | 低 | 已完成 |
+| 25 | Fork 跨平台三端发布工作流（Linux / Windows / macOS arm64） | `bc51317c1` | CI / 发布 | 低 | 已完成 |
+| 26 | Blender 3D 深化：置顶 `Blender Settings` 设置层、一键 Live Link 双向热编辑、控件暴露、Area 面光源与 3D 三轴 Gizmo | `f86116f44` | 3D 渲染 / 桥接 / UI | 高 | 已完成 |
+| 27 | 图层组文件夹完整落地（嵌套折叠、开关继承、组级效果、组级 3D 覆写与 `layerOrder3d`、90° 树状缩进参考线） | `f86116f44` | 图层 / 时间轴 / 渲染 | 高 | 已完成 |
+| 28 | 效果蒙版引用（Compositing Options ▸ Mask Reference）与效果不透明度（`effectOpacity`） | `f86116f44` | 效果 / 渲染 / AEP | 高 | 已完成 |
+| 29 | 图层样式复制/粘贴（`layer.style.copy` / `layer.style.paste` 与 `edit.copy` / `edit.paste` 集成） | `f86116f44` | 图层样式 / 编辑 | 中 | 已完成 |
+| 30 | 插件声明式缓存池与磁盘持久化（`PluginCacheConfig` / `ec_cache_*` / `Accountant` / `DiskCache`）及求值帧缓存键优化 | `f86116f44` | 插件 / 缓存 | 高 | 已完成 |
+| 31 | 外部插件独立编辑器会话（`open_editor` 独立 IPC 与共享帧交换）、Helper 进度条与退出时进程组安全回收 | `f86116f44` | 插件 / Helper / UI | 高 | 已完成 |
+| 32 | 嵌套插件参数分组与旧工程迁移 | `f86116f44` | 插件 / 迁移 | 中 | 已完成 |
+| 33 | CPU / GPU 原生 2D 效果 ROI 裁剪与图层剔除 | `f86116f44` | 渲染性能 / GPU | 高 | 已完成 |
+| 34 | 内置简体中文效果参数词典（`effect_params_builtin.rs`）与透明/SVG 图标资产补充 | `f86116f44` | i18n / 品牌资产 | 低–中 | 已完成 |
 
 ---
 
@@ -183,18 +193,75 @@
 - **区别**：`prop_value_x` 在矢量属性带约束比例/通道链接按钮时左移 `PROPERTY_VECTOR_LINK_W`，避免 3D Scale 按钮在默认列宽下压到或越过 Timeline pick whip。
 - **文件**：`crates/ui-egui/src/panels/timeline.rs`、`crates/ui-egui/tests/it/ui_tail.rs`。
 
+### 25. Fork 跨平台三端发布工作流（`bc51317c1`）
+- **区别**：新增 `.github/workflows/effectcraft-m-release.yml`，支持 tag（`effectcraft-m-v*`）或手动 `workflow_dispatch` 触发 `Linux x86_64`、`Windows x86_64`、`macOS arm64` 三端构建并自动发布 prerelease（附带 SHA-256 与本差异说明）。
+- **文件**：`.github/workflows/effectcraft-m-release.yml`。
+
+### 26. Blender 3D 深化（`f86116f44`）
+- **区别**：
+  - 引入置顶 `LayerSource::BlenderSettings` 全局设置层（不可删除/复制/排序），在使用 Blender 3D 渲染器时自动维护，集中管理渲染引擎、采样数、`unitScale`、`syncEcLayers`、`syncEcLights`、环境光遮蔽（AO）与 `clayMode` 白模覆写。
+  - 时间轴 `.blend` 图层新增橙色 Blender 开关（`blender.openLive`），一键拉起并连接实时 Blender GUI；后台监控 `.blend` 文件变更与变换矩阵回传（`blender.applyLiveTransform`），支持防回声抑制。
+  - 新增 `blender.inspectControls`、`blender.exposeControl`、`blender.unexposeControl`、`blender.syncControls`、`blender.syncCustomProps`，可将 Blender 对象属性与自定义属性映射到时间轴做关键帧动画（支持 float/int/bool/enum/vec3/color/string 与百分比缩放，自动临时静音冲突 F-Curve）。
+  - 新增 `LightKind::Area` 面光源（Rectangle / Square / Disk / Ellipse、Size / SizeY / Spread），接入灯光对话框与 Blender 灯光/World 同步。
+  - 合成视图中为 `.blend` / Model / Primitive 等无 2D 边框的 3D 图层绘制中心移动点与局部 XYZ 三轴 Gizmo。
+- **文件**：`crates/project/src/{build,comp,layer}.rs`、`crates/engine/src/cmd/{model3d,three_d}.rs`、`crates/host/src/blender.rs`、`crates/render/src/three_d/{blender,light,compose}.rs`、`crates/ui-egui/src/panels/{dialogs_3d,timeline,viewer}.rs`、`crates/ui-egui/src/app/frame.rs`、`tools/blender-bridge/{ec_blender_core,effectcraft_live_addon}.py`。
+
+### 27. 图层组文件夹完整落地与树状缩进参考线（`f86116f44`）
+- **区别**：
+  - 完整注册并接入 `layer.newGroup`、`layer.group`、`layer.ungroup`、`layer.toggleGroupCollapse`、`layer.groupSettings` 及 `layer.arrange` 的 `intoGroup` / `setGroup`。
+  - 支持嵌套折叠、组级视频/音频/Solo/锁定/Shy 继承、组级视频效果仅作用于子层，以及组级 3D 渲染器覆写（Classic / Advanced / Blender 3D）与按图层顺序 3D 合成（`layerOrder3d`）。
+  - 为时间轴图层组/展开属性与效果控件绘制 90° L 形树状缩进参考线，并新增偏好设置 `appearance.treeGuideBrightness`（-1 隐藏 … 1 增亮）。
+- **文件**：`crates/project/src/{comp,layer,build}.rs`、`crates/engine/src/cmd/layer/{groups,parent,switches,timing}.rs`、`crates/engine/src/cmd/prop.rs`、`crates/engine/src/settings/prefs/{dialog,document,sections}.rs`、`crates/render/src/three_d/compose.rs`、`crates/ui-egui/src/panels/timeline.rs`、`crates/ui-egui/src/widgets.rs`。
+
+### 28. 效果蒙版引用与效果不透明度（`f86116f44`）
+- **区别**：
+  - 新增 `Compositing Options ▸ Mask Reference`（`effect.addMaskReference` / `effect.removeMaskReference`），被引用的蒙版停止裁剪整层而仅限制该效果的作用范围，支持多蒙版组合与增删重排同步。
+  - 新增 `effectOpacity` 效果不透明度（与输入按百分比混合），打通项目模型、CPU/GPU 渲染、时间轴/效果控件 UI 及 AEP 导入导出。
+- **文件**：`crates/project/src/effect_masks.rs`、`crates/effects/src/lib.rs`、`crates/engine/src/cmd/effect.rs`、`crates/render/src/masks.rs`、`crates/gpu/src/walk.rs`、`crates/aep/src/{export,import}/effects.rs`、`crates/ui-egui/src/panels/timeline.rs` 及对应测试。
+
+### 29. 图层样式复制/粘贴（`f86116f44`）
+- **区别**：新增 `layer.style.copy` / `layer.style.paste` 并整合进 `edit.copy` / `edit.paste`；选中 Layer Styles 组或单个样式时可直接复制粘贴到其他可应用样式的未锁定图层，保留目标合成的 Global Light。
+- **文件**：`crates/engine/src/cmd/{styles,edit}.rs`、`crates/ui-egui/src/menus/frontend.rs`、`docs/control-protocol.md`。
+
+### 30. 插件声明式缓存池与求值帧缓存键优化（`f86116f44`）
+- **区别**：
+  - 新增 `crates/effects/src/plugin_cache.rs`，插件 manifest 可声明缓存模式、有界 `temporal_radius` 及命名中间缓存池（深度图、遮罩、光流等），接入统一内存 `Accountant` 淘汰与可选 `DiskCache` 持久化；WASM 侧暴露 `ec_cache_*` 导入。
+  - 优化图层缓存键的求值哈希（`hash_overrides` / `hash_node_evaluated`），编辑后半段关键帧时保留前半段已缓存帧命中。
+- **文件**：`crates/effects/src/plugin_cache.rs`、`crates/effects/src/plugin.rs`、`crates/plugin/src/wasm.rs`、`crates/render/src/{cache,disk_cache,fx_host,memory}.rs`、`crates/render/src/tests/time.rs`。
+
+### 31. 外部插件独立编辑器会话、Helper 进度条与安全进程组回收（`f86116f44`）
+- **区别**：
+  - 新增 `open_editor` 协议与每会话独立 IPC + 共享帧交换文件（`SessionExchange`），外部插件编辑器以独立窗口运行且不阻塞主渲染管线与锁。
+  - 效果控件面板展示外部 Helper 实时渲染进度条，拖拽时间轴时不误取消活跃进度。
+  - 新增 `crates/helper-host/src/process.rs` 按进程组管理子进程，在 GUI/CLI 退出时执行 `begin_exit()` 与 `stop_helpers()`，避免退出死锁或残留孤儿进程。
+- **文件**：`crates/helper-host/src/{editor_session,process,client,protocol,serve}.rs`、`crates/ui-egui/src/panels/effect_controls/{editor_sessions,custom_ui,panel}.rs`、`apps/{effectcraft,effectcraft-cli}/src/main.rs`、`docs/external-helpers.md`。
+
+### 32. 嵌套插件参数分组与旧工程迁移（`f86116f44`）
+- **区别**：支持插件参数按路径嵌套分组（`nested_group`），并在 `crates/effects/src/migrate.rs` 中补充平铺参数到分组参数的旧工程升级迁移与清理逻辑。
+- **文件**：`crates/effects/src/{lib,migrate}.rs`。
+
+### 33. CPU / GPU 原生 2D 效果 ROI 裁剪与图层剔除（`f86116f44`）
+- **区别**：在 CPU 管线与 GPU walk 路径中补齐 2D 效果 ROI 裁剪计算、缓存隔离以及按 ROI 剔除不可见图层（保留模板遮罩语义），并附 CPU/GPU 一致性测试与 1080p ROI 加速基准。
+- **文件**：`crates/render/src/{pipeline,accel}.rs`、`crates/gpu/src/{walk,tests}.rs`、`crates/render/src/tests/roi.rs`。
+
+### 34. 内置简体中文效果参数词典与透明/SVG 图标资产（`f86116f44`）
+- **区别**：
+  - 新增 `crates/ui-egui/src/i18n/effect_params_builtin.rs`，提供内置简体中文效果/插件参数、子分组与下拉选项词典，与外部语言包及内容哈希热重载协同工作。
+  - 补充并更新 `assets/app-icon/effectcraft-m-{128,256,1024}.png` 及透明底与 SVG 版本图标（`effectcraft-m.svg`、`effectcraft-m-transparent.svg`、`effectcraft-m-transparent-1024.png`）。
+- **文件**：`crates/ui-egui/src/i18n/{effect_params_builtin,effect_params}.rs`、`assets/app-icon/effectcraft-m*`。
+
 ---
 
 ## 三、未接线遗留文件与旧文档差异核实
 
 以下内容曾出现在旧版 `docs/local-feature-specs.md`（`local/full-v0.26`）中，但经核对**不在当前 `local/effectcraft-m` 分支生效**：
 
-1. **图层组文件夹（`layer.group` / `layer.ungroup` / `layer.toggleGroupCollapse`）**：仅保留了独立源文件 `crates/engine/src/cmd/layer/groups.rs`，尚未在 `mod` 与命令表中注册，且 `Layer` 结构体上暂无 `group_folder` / `group_collapsed` / `group_id` 字段。
+1. ~~**图层组文件夹（`layer.group` / `layer.ungroup` / `layer.toggleGroupCollapse`）**~~：已在 `f86116f44` 完整落地并接入命令注册表、渲染管线与 UI（含组级 3D 覆写与 `layerOrder3d`）。
 2. ~~**外部语言包导出命令 `i18n.exportTemplate`**~~：已接入 UI 命令与 `Settings ▸ General ▸ Language`（含 `Open Folder` / `Reload Packs`）。
-3. ~~**效果参数翻译词典全面接入**~~：已接入 `app/frame.rs`、`i18n/effects.rs` 与 `effect_controls/rows.rs`。
-4. **嵌套插件参数分组（`crates/effects/src/migrate.rs`）**：当前分支相对上游 0 行改动，未包含。
-5. **单蒙版参数 `PluginParamKind::Mask` / `ec_set_mask` / `ec_mask_index`**：当前分支无相关符号，未包含。
-6. **旧版独立 GPU ROI 裁剪补丁**：当前分支对 `crates/gpu/src/walk.rs` 与 `crates/render/src/pipeline.rs` 仅含 Auto Proxy 相关适配，不含旧版 GPU ROI 裁剪补丁。
+3. ~~**效果参数翻译词典全面接入**~~：已接入 `app/frame.rs`、`i18n/effects.rs` 与 `effect_controls/rows.rs`，并补充 `effect_params_builtin.rs`。
+4. ~~**嵌套插件参数分组（`crates/effects/src/migrate.rs`）**~~：已在 `f86116f44` 实现嵌套分组与旧工程迁移。
+5. **单蒙版参数 `PluginParamKind::Mask` / `ec_set_mask` / `ec_mask_index`**：当前分支无相关符号，未包含（已提供更通用的 `Compositing Options ▸ Mask Reference` 效果蒙版引用）。
+6. ~~**旧版独立 GPU ROI 裁剪补丁**~~：已在 `f86116f44` 补齐 CPU / GPU 原生 2D 效果 ROI 裁剪与图层剔除。
 7. **Windows 无边框集成标题栏启用**：`app.integrated_titlebar` 字段仍为上游状态（默认 `false`），`apps/effectcraft/src/main.rs` 未开启 `.with_decorations(false)`。
 
 ---

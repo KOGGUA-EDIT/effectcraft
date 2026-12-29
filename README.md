@@ -1,4 +1,104 @@
 <p align="center">
+  <img src="assets/app-icon/effectcraft-m-256.png" width="112" height="112" alt="EffectCraft (M) icon">
+</p>
+
+<h1 align="center">EffectCraft (M)</h1>
+
+<p align="center">
+  <b>个人定制分支：<code>KOGGUA-EDIT/effectcraft</code> · <code>effectcraft-m</code></b><br>
+  基于上游 <a href="https://github.com/storytold/effectcraft"><code>storytold/effectcraft</code></a>（共同祖先 <code>dfa38e928</code>）二次开发，非 ArtCraft 官方发布版。
+</p>
+
+<p align="center">
+  <a href="#功能新增简介">功能新增简介</a> ·
+  <a href="#详细功能说明">详细功能说明</a> ·
+  <a href="docs/local-feature-specs.md">逐项提交与文件对照清单</a> ·
+  <a href="#effectcraft">官方原版 README（英文）</a>
+</p>
+
+> [!NOTE]
+> 本分支使用独立应用标识 `ai.storyteller.effectcraft.m` 与专属图标，可与官方版 EffectCraft 并存安装与运行。
+> 当前相对上游共同祖先 `dfa38e928`（`v0.27.0-nightly.20261224`）共包含 **26 个新增提交**（236 个文件变更）。
+
+## 与官方版区别 · 功能新增简介
+
+相比官方 `storytold/effectcraft` 主分支，**EffectCraft (M)** 主要围绕 **Blender 3D 联动、图层组织与效果蒙版、插件运行时与生态、渲染性能、以及中文与日常工作流** 做了系统增强：
+
+| 领域 | 新增能力概览 |
+|---|---|
+| **3D 与 Blender 联动** | 新增统一 `Blender 3D` 渲染器（无头常驻 + 跨平台 Live Link 双向热编辑）、置顶 `Blender Settings` 全局设置层（白模/AO/引擎采样）、时间轴控件与自定义属性暴露、`Area` 面光源、非 2D 边框 3D 图层的三轴 Gizmo |
+| **图层组织与时间轴** | 完整落地**图层组文件夹**（嵌套折叠、开关继承、组级效果、组级 3D 渲染器覆写与 `layerOrder3d`）、**每层 Auto Proxy 自动代理**、**效果蒙版引用**（Compositing Options ▸ Mask Reference）与**效果不透明度**、图层样式复制/粘贴、90° 树状缩进参考线、内联轨道遮罩切换、Time Remap 按项目时间样式编辑 |
+| **插件运行时与生态** | WASM 引擎切换 **Wasmtime (Cranelift + SIMD) + 多核分带渲染**；新增 `Curve` 参数、视图覆盖层、图层蒙版路径传入、通用 `custom_ui` 画布与弹出窗；新增**插件声明式缓存池与磁盘持久化**、**独立外部编辑器会话**（`open_editor`）、Helper 实时进度条、安全进程组退出回收与嵌套参数分组迁移 |
+| **渲染性能** | 新增 **CPU / GPU 原生 2D 效果 ROI 裁剪与不可见图层剔除**，并优化帧缓存键求值哈希，修改后半段关键帧不再误伤前半段已缓存帧 |
+| **文本 / 音频 / ScriptUI** | 文本动画器 Range Selector 从 6 种扩展到 **13 种曲线** + 镜像开关 + 3 个新预设；支持**始终播放根合成音频**（偏移播放时钟）；ScriptUI 支持外部翻译包、滚轮/触控板捏合事件与 `canvas` 绘制缓存 |
+| **UI / 主题 / 多语言** | 新增可停靠 **Effect Manager** 面板（自动归类 / 3 级自定义目录）、自定义工作区排序与编辑对话框、经典软暗色主题与面板微渐变、搜索框一键清空、约束比例双形态锁链图标、底栏垂直滚轮横滑；接入**外部 UI / 插件参数语言包**与**内置简体中文效果参数词典** |
+| **独立通道与三端发布** | 独立 `ai.storyteller.effectcraft.m` 通道标识、专属 PNG/SVG 图标，以及 **Linux x86_64 / Windows x86_64 / macOS arm64** 三端自动构建发布工作流 |
+
+---
+
+## 与官方版区别 · 详细功能说明
+
+### 一、3D 渲染与 Blender 深度集成
+
+- **统一 Blender 3D 渲染器与严格隔离**：合成设置、偏好设置与视图底栏升级为 `Classic 3D` / `Advanced 3D` / `Blender 3D` 三选一；仅在 `Blender 3D` 合成下调用外部 Blender，普通 Classic / Advanced 3D 合成绝不拉起 Blender。
+- **双模式跨平台桥接**：不内嵌 Blender 本体，自动探测本机 Blender 4.x / 5.x（可通过 `EFFECTCRAFT_BLENDER` 覆盖）；
+  - **常驻无头 Worker**：通过 stdin/stdout 协议让 `.blend` 场景常驻内存，使用 `/dev/shm`（不可用时回退临时目录）交换线性 RGBA f32 贴图与 16-bit half-float OpenEXR 渲染结果。
+  - **Live Link 实时联动**：Linux / macOS 使用 Unix Domain Socket，Windows 使用带随机 `auth_token` 的 `127.0.0.1` loopback TCP 自动发现，均可通过 `EFFECTCRAFT_BLENDER_SOCKET` 覆盖。
+- **置顶 `Blender Settings` 全局设置层**：在使用 Blender 3D 渲染器的合成中自动维护一个置顶且不可删除/复制/排序的设置层，集中管理渲染引擎、采样数、`unitScale`、`syncEcLayers`、`syncEcLights`、环境光遮蔽（AO）与 `clayMode` 白模覆写。
+- **一键 Live GUI 双向热编辑**：时间轴 `.blend` 图层提供橙色 Blender 开关（`blender.openLive`），一键打开并连接实时 Blender GUI；后台监听 `.blend` 修改与变换矩阵回传（`blender.applyLiveTransform`），自带防回声抑制。
+- **时间轴控件与属性暴露**：新增 `blender.inspectControls`、`blender.exposeControl`、`blender.unexposeControl`、`blender.syncControls`、`blender.syncCustomProps`，可将 Blender 对象属性及自定义属性（float / int / bool / enum / vec3 / color / string，含百分比缩放）暴露到时间轴做关键帧动画，并自动临时静音冲突 F-Curve。
+- **Area 面光源与 3D 三轴 Gizmo**：新增 `LightKind::Area`（Rectangle / Square / Disk / Ellipse、Size / SizeY / Spread），接入灯光对话框与 Blender 同步；在合成视图中为 `.blend` / Model / Primitive 等无 2D 边框的 3D 图层绘制中心移动点与局部 XYZ 三轴箭头。
+
+### 二、图层组织、合成选项与时间轴增强
+
+- **图层组文件夹（Layer Groups）**：完整接入 `layer.newGroup`、`layer.group`、`layer.ungroup`、`layer.toggleGroupCollapse`、`layer.groupSettings` 及 `layer.arrange` 的 `intoGroup` / `setGroup`；支持嵌套折叠、视频/音频/Solo/锁定/Shy 开关继承、组级视频效果仅作用于子层，以及**组级 3D 渲染器覆写**与**按图层顺序 3D 合成**（`layerOrder3d`）。
+- **每层 Auto Proxy 自动代理**：新增 `layer.autoProxy` / `layer.clearProxy` 与确认对话框，单层离线渲染为 100% 分辨率 ProRes 4444 RGBA 透明代理，时间条显示 45° 黄色斜条（渲染中滚动、完成后静态），3D 代理层自动绕过实时 3D 组。
+- **效果蒙版引用与效果不透明度**：新增 `Compositing Options ▸ Mask Reference`（`effect.addMaskReference` / `effect.removeMaskReference`）与 `effectOpacity`，被引用的蒙版停止裁剪整层而仅限制该效果作用范围，打通项目模型、CPU/GPU 渲染、时间轴/效果控件 UI 及 AEP 导入导出。
+- **图层样式复制/粘贴**：新增 `layer.style.copy` / `layer.style.paste` 并整合进 `edit.copy` / `edit.paste`，粘贴时保留目标合成的 Global Light。
+- **树状缩进参考线**：在时间轴图层组/展开属性与效果控件绘制 90° L 形树状引导线，可在设置中通过 `appearance.treeGuideBrightness` 调整亮度或隐藏。
+- **时间轴高频操作修复**：Track Matte 列内联 Alpha/Luma 与 Invert 图标开关；Time Remap 按项目时间显示样式显示并支持 `45f` / `*2` / `/2` 编辑，修复标尺顶边拖动死区；限制行内重命名/备注框高度在 19 px 行内；修复默认列宽下 3D Scale 约束比例按钮压到 pick whip 的布局问题。
+
+### 三、插件运行时、ABI 扩展与外部 Helper 生态
+
+- **Wasmtime JIT + SIMD + 多核并行**：WASM 插件运行时由 `wasmi` 解释器升级为 `wasmtime 48`（Cranelift JIT、SIMD、fuel 计量与内存限额），通过 `rayon` 支持 `ec_render_rows` 分带并行渲染。
+- **插件参数与视图交互扩展**：
+  - 新增 `PluginParamKind::Curve` 参数类型与行内曲线编辑器（支持单通道及 RGB 四通道 LUT 展开）。
+  - 新增合成视图覆盖层（`ec_overlay`）及 `linkedPoints` 联动点拖动。
+  - 新增图层蒙版路径传递（`ec_set_masks`）。
+  - 新增通用自定义画布 `custom_ui`（`UiDrawOp` / `UiEvent`）与独立弹出窗口（`draw_popouts`）。
+- **插件声明式缓存池与磁盘持久化**：插件可在 manifest 中声明缓存模式、有界 `temporal_radius` 及命名中间缓存池（深度图、遮罩、光流等），接入统一内存 `Accountant` 淘汰与可选 `DiskCache` 持久化；WASM 侧暴露 `ec_cache_*` 导入。
+- **外部插件独立编辑器会话**：新增 `open_editor` 协议（详见 [`docs/external-helpers.md`](docs/external-helpers.md)），每个外部插件编辑器窗口拥有独立 IPC 通道与共享帧交换文件（`SessionExchange`），不阻塞主渲染管线。
+- **Helper 进度条与安全进程组回收**：效果控件面板显示外部 Helper 实时渲染进度条且拖拽时间轴不误取消活跃进度；新增进程组管理，GUI/CLI 退出时主动停止 Helper 并回收子进程，避免死锁或孤儿进程。
+- **嵌套插件参数分组与迁移**：支持插件参数按路径嵌套分组，旧工程升级时自动迁移平铺参数。
+
+### 四、渲染性能与缓存优化
+
+- **CPU / GPU 原生 2D 效果 ROI 裁剪与图层剔除**：补齐 2D 效果 ROI 区域裁剪计算、缓存隔离与不可见图层剔除（保留模板遮罩语义），并附 CPU/GPU 一致性测试与 1080p ROI 加速基准。
+- **求值级帧缓存键**：改进图层缓存键的求值哈希，修改时间轴后半段关键帧时可保留前半段已缓存帧命中。
+
+### 五、文本动画、音频与 ScriptUI
+
+- **文本动画器 Range Selector 扩展**：形状曲线从 6 种扩为 13 种（新增 `Bounce`、`Elastic`、`Back`、`Expo`、`Sine`、`Sharp`、`Wave`），新增 `curveFreq` / `curveStrength` / `curveDecay` 与 `reverseShape` 镜像开关；新增 `Bounce Drop`、`Elastic Pop`、`Wave Ripple` 菜单预设并支持旧工程自动补齐属性。
+- **始终播放根合成音频**：新增偏好项 `audio.playRootCompAudio` 与时间轴喇叭快捷开关，在预合成内部预览/拖拽时按嵌套偏移时钟保持根合成音频可听。
+- **ScriptUI 增强**：支持 `Scripts/translations` 显示期外部翻译包；支持鼠标滚轮与触控板滚动/捏合事件（不被外层 Dock 滚动区抢占）；支持 `canvas` 绘制缓存与绘制前指针事件分发。
+
+### 六、UI 界面、工作区、主题与多语言（i18n）
+
+- **独立 Effect Manager 面板**：`Window > Effect Manager` 支持 `Auto Categories`（按厂商/套件前缀自动归类）和最多 3 级 `Custom` 自定义目录树，支持搜索、排序、隐藏与 `<settings>/effect_manager.json` 导入导出。
+- **自定义工作区管理**：顶栏工作区栏支持自定义顺序、显示数量与溢出菜单，并新增 `Edit Workspaces` 对话框。
+- **经典软暗色主题与视觉细节**：恢复 `effectcraft.classic` Dock 主题；新增 `appearance.panelGradients` 面板顶部微渐变开关与全分组聚焦外框；通用 `search_field` 增加一键清空按钮（`×`）；区分约束比例「已链接/已断开」双形态锁链图标；合成视图底栏支持普通垂直滚轮横向滚动。
+- **外部语言包与内置简中效果参数词典**：支持 `<settings>/Translations/<lang>.json` 与 `<settings>/Plug-ins/translations/<lang>.json`（含内容哈希热重载），内置完整简体中文效果参数词典并全面接入 Effect Controls 与时间轴；在 `Settings ▸ General ▸ Language` 提供 `Export Template…`、`Open Folder`、`Reload Packs`。
+
+### 七、品牌通道与三端自动发布
+
+- **独立标识与图标**：`APP_ID` 为 `ai.storyteller.effectcraft.m`，提供专属 PNG / 透明底 / SVG 图标资产（`assets/app-icon/effectcraft-m*`）。
+- **三端发布工作流**：新增 `.github/workflows/effectcraft-m-release.yml`，支持 tag（`effectcraft-m-v*`）或手动触发构建 **Linux (`x86_64`)**、**Windows (`x86_64`)**、**macOS (`arm64`)** 并自动发布 GitHub Prerelease。
+
+> 完整的逐项提交哈希、文件清单与状态核对请见 [`docs/local-feature-specs.md`](docs/local-feature-specs.md)。
+
+---
+
+<p align="center">
   <a href="https://getartcraft.com/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artcraft-logo-white.svg">
