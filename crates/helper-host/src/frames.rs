@@ -80,6 +80,34 @@ impl Exchange {
         self.read_into(at, &mut out)?;
         Ok(out)
     }
+
+    /// Write raw bytes (e.g. a cached plug-in pool blob) at `offset`.
+    pub fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if data.len() > effectcraft_effects::plugin_cache::MAX_ENTRY_BYTES {
+            return Err("cache blob exceeds max entry bytes".into());
+        }
+        self.file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        self.file.write_all(data).map_err(io)
+    }
+
+    /// Read `len` raw bytes (e.g. a cached plug-in pool blob) from `offset`.
+    pub fn read_bytes(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        if len > effectcraft_effects::plugin_cache::MAX_ENTRY_BYTES as u64 {
+            return Err("cache blob exceeds max entry bytes".into());
+        }
+        let n = usize::try_from(len).map_err(|_| "cache blob length overflow".to_string())?;
+        let mut out = vec![0u8; n];
+        self.file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        self.file.read_exact(&mut out).map_err(io)?;
+        Ok(out)
+    }
+
+    /// Shrink the exchange file down to `len` bytes if it is currently larger (releasing `/dev/shm` pages).
+    pub fn truncate(&mut self, len: u64) {
+        if self.file.metadata().is_ok_and(|m| m.len() > len) {
+            let _ = self.file.set_len(len);
+        }
+    }
 }
 
 fn io(e: std::io::Error) -> String {

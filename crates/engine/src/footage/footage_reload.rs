@@ -449,6 +449,7 @@ pub(crate) fn forget_media(s: &mut Session, paths: &BTreeSet<String>) {
     s.footage_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     s.note_reloaded(paths);
     s.layer_cache.clear();
+    effectcraft_effects::plugin_cache::purge();
     s.events.push(crate::Event::PurgeCaches);
 }
 

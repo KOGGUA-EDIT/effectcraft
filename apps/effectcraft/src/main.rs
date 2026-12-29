@@ -864,6 +864,10 @@ impl eframe::App for Desktop {
             log::info!("the window is closing");
             self.launch.exited();
             self.window.save(self.app.session.config.as_deref());
+            // Stop waiting workers and terminate helper process groups before `app.on_exit()`,
+            // which loops until frame workers drain (avoiding exit deadlock on a busy helper).
+            self.app.begin_exit();
+            effectcraft_host::stop_helpers();
             self.app.on_exit();
             // macOS quits inside AppKit's terminate after this hook and never returns from
             // `run_native`, so the session record is finished here too (once, whichever runs first).

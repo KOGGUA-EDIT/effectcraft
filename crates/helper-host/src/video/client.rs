@@ -123,6 +123,7 @@ enum Line {
 
 struct Conn {
     child: Child,
+    pgid: u32,
     /// Request lines for the writer thread, which owns the helper's stdin: a helper that stops
     /// reading can block that thread, never the export waiting for it.
     input: Sender<Vec<u8>>,
@@ -532,20 +533,11 @@ impl VideoHelper {
     /// else still has it mapped can only write into a file nobody reads, and the next helper
     /// gets a new one.
     fn stop(&mut self, count: bool) {
-        let Some(mut conn) = self.conn.take() else { return };
+        let Some(conn) = self.conn.take() else { return };
         self.shared = None;
-        let _ = conn.child.kill();
-        let started = Instant::now();
-        loop {
-            match conn.child.try_wait() {
-                Ok(None) if started.elapsed() < self.opts.stop_wait => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
-                    break;
-                }
-                Ok(Some(_)) | Err(_) => break,
-            }
-        }
+        let Conn { mut child, input, pgid, .. } = conn;
+        drop(input);
+        crate::process::terminate_tree(&mut child, pgid, Duration::ZERO);
         if count && blocklist::note_crash(BLOCK_ID) {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
@@ -606,13 +598,9 @@ fn planes(base: u64, width: u32, height: u32) -> [Plane; 3] {
 
 fn spawn(cmd: &mut Command) -> Result<Conn, String> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console window for the helper.
-        cmd.creation_flags(0x0800_0000);
-    }
+    crate::process::configure_child(cmd);
     let mut child = cmd.spawn().map_err(|e| format!("can't start the video helper {:?}: {e}", cmd.get_program()))?;
+    let pgid = child.id();
     let (Some(stdin), Some(stdout), stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -673,7 +661,7 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
             }
         });
     }
-    Ok(Conn { child, input, written, rx })
+    Ok(Conn { child, pgid, input, written, rx })
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {

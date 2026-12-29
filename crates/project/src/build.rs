@@ -794,6 +794,13 @@ pub fn light_options(ids: &mut Ids, kind: LightKind) -> PropGroup {
             .with(ids.prop("coneAngle", "Cone Angle", Value::Scalar(90.0)).with_ui(ParamUi::Angle))
             .with(ids.prop("coneFeather", "Cone Feather", Value::Scalar(50.0)).with_ui(ParamUi::Percent));
     }
+    if kind == LightKind::Area {
+        g = g
+            .with(ids.prop("shape", "Shape", Value::Enum(0)).with_ui(popup(&["Rectangle", "Square", "Disk", "Ellipse"])))
+            .with(ids.prop("size", "Width", Value::Scalar(200.0)).with_ui(ParamUi::Pixels))
+            .with(ids.prop("sizeY", "Height", Value::Scalar(200.0)).with_ui(ParamUi::Pixels))
+            .with(ids.prop("spread", "Spread", Value::Scalar(180.0)).with_ui(ParamUi::Angle));
+    }
     if kind == LightKind::Environment {
         // The environment image: a layer (footage, comp…) mapped as an equirectangular panorama;
         // none = the comp's Environment Layer, or a flat default environment of the light's
@@ -851,18 +858,40 @@ pub fn model_material_options(ids: &mut Ids, primitive: bool) -> PropGroup {
     g
 }
 
-/// Blender Scene Options of a `LayerSource::Blender` layer.
-pub fn blender_options(ids: &mut Ids) -> PropGroup {
-    ids.group("blenderOptions", "Blender Options")
+/// Composition-level Blender 3D renderer settings (on the pinned `LayerSource::BlenderSettings` layer).
+pub fn blender_render_options(ids: &mut Ids) -> PropGroup {
+    ids.group("blenderOptions", "Blender Settings")
         .with(ids.prop("unitScale", "Unit Scale", Value::Scalar(0.01)).with_ui(slider(0.000_001, 1000.0, 0.001, 1.0, 4)))
         .with(ids.prop("renderEngine", "Render Engine", Value::Enum(0)).with_ui(popup(&["EEVEE", "Cycles"])))
         .with(ids.prop("samples", "Samples", Value::Scalar(16.0)).with_ui(slider(1.0, 4096.0, 1.0, 128.0, 0)))
-        .with(ids.prop("sceneName", "Scene", Value::Str(String::new())).with_ui(ParamUi::Text))
-        .with(ids.prop("collection", "Collection", Value::Str(String::new())).with_ui(ParamUi::Text))
         .with(ids.prop("syncEcLayers", "Sync EffectCraft Layers", Value::Bool(true)).with_ui(ParamUi::Checkbox))
         .with(ids.prop("syncEcLights", "Sync EffectCraft Lights", Value::Bool(true)).with_ui(ParamUi::Checkbox))
         .with(ids.prop("ambientOcclusion", "Ambient Occlusion", Value::Bool(true)).with_ui(ParamUi::Checkbox))
         .with(ids.prop("aoDistance", "AO Distance", Value::Scalar(1.5)).with_ui(slider(0.05, 20.0, 0.1, 5.0, 2)))
+        .with(ids.prop("clayMode", "Clay Mode", Value::Bool(false)).with_ui(ParamUi::Checkbox))
+}
+
+/// Per-layer Blender Scene Options of a `LayerSource::Blender` layer.
+pub fn blender_layer_options(ids: &mut Ids) -> PropGroup {
+    ids.group("blenderOptions", "Blender Options")
+        .with(ids.prop("sceneName", "Scene", Value::Str(String::new())).with_ui(ParamUi::Text))
+        .with(ids.prop("collection", "Collection", Value::Str(String::new())).with_ui(ParamUi::Text))
+        .with(ids.prop("transformMode", "Transform Mode", Value::Enum(0)).with_ui(popup(&["Inverse Camera", "Transform Object"])))
+        .with(ids.prop("transformTarget", "Transform Target", Value::Str(String::new())).with_ui(ParamUi::Text))
+        .with(ids.prop("controlObject", "Control Object", Value::Str(String::new())).with_ui(ParamUi::Text))
+}
+
+/// Backwards-compatible alias for per-layer Blender options.
+pub fn blender_options(ids: &mut Ids) -> PropGroup {
+    blender_layer_options(ids)
+}
+
+/// Per-group folder 3D settings (on `group_folder` layers, synced with `Layer::group_renderer`
+/// and `Layer::group_layer_order_3d`).
+pub fn group_options(ids: &mut Ids) -> PropGroup {
+    ids.group("groupOptions", "Group Options")
+        .with(fixed(ids.prop("renderer", "3D Renderer", Value::Enum(0)).with_ui(popup(&["Inherit", "Classic 3D", "Advanced 3D", "Blender 3D"]))))
+        .with(fixed(ids.prop("layerOrder3d", "Layer-Order 3D", Value::Bool(false)).with_ui(ParamUi::Checkbox)))
 }
 
 /// Geometry Options of an imported model layer: model units → pixels, and the animation clip
@@ -931,6 +960,7 @@ pub fn default_label(src: &LayerSource, project: &Project) -> Label {
         LayerSource::Null => Label::Red,
         LayerSource::Camera | LayerSource::Light { .. } => Label::Pink,
         LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } => Label::Aqua,
+        LayerSource::BlenderSettings => Label::Purple,
     }
 }
 
@@ -953,6 +983,40 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         _ => [w / 2.0, h / 2.0],
     };
     let mut root = ids.group("layer", name);
+    if matches!(source, LayerSource::BlenderSettings) {
+        root.children.push(blender_render_options(&mut ids).into());
+        let switches = Switches { video: false, audio: false, three_d: false, ..Switches::default() };
+        return Layer {
+            id,
+            name: comp.unique_layer_name(name),
+            name_follows_text: None,
+            source,
+            label,
+            comment: String::new(),
+            start_time: Tick::ZERO,
+            in_point: Tick::ZERO,
+            out_point: comp.duration,
+            stretch: 100.0,
+            switches,
+            blend_mode: BlendMode::Normal,
+            preserve_transparency: false,
+            track_matte: None,
+            parent: None,
+            markers: vec![],
+            markers_locked: false,
+            environment: false,
+            environment_background: false,
+            proxy: None,
+            group_folder: false,
+            group_collapsed: false,
+            group_id: None,
+            group_renderer: None,
+            group_layer_order_3d: false,
+            pinned_top: true,
+            auto_orient: crate::AutoOrient::Off,
+            props: root,
+        };
+    }
     match &source {
         LayerSource::Text => {
             root.children.push(text(&mut ids, TextDoc::default()).into());
@@ -962,12 +1026,12 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         }
         _ => {}
     }
-    if source.is_model() || source.is_blender() {
-        // Model and Blender scene layers have no masks or effects (apply effects via adjustment layers or precomps).
+    if source.is_model() {
+        // Model layers have no masks or effects (apply effects via adjustment layers or precomps).
+    } else if source.is_blender() || matches!(source, LayerSource::Null) {
+        root.children.push(effects(&mut ids).into());
     } else if source.is_av() {
         root.children.push(masks(&mut ids).into());
-        root.children.push(effects(&mut ids).into());
-    } else if matches!(source, LayerSource::Null) {
         root.children.push(effects(&mut ids).into());
     }
     let mut tr = transform(&mut ids, anchor, [cw / 2.0, ch / 2.0]);
@@ -986,7 +1050,7 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         root.children.push(camera_options_for(&mut ids, zoom, cw).into());
     } else if let LayerSource::Light { kind } = source {
         let mut g = ids.group("transform", "Transform");
-        if matches!(kind, LightKind::Spot | LightKind::Parallel) {
+        if matches!(kind, LightKind::Spot | LightKind::Parallel | LightKind::Area) {
             g.children.push(ids.prop("poi", "Point of Interest", Value::Vec3([cw / 2.0, ch / 2.0, 0.0])).with_ui(ParamUi::Point3).spatial().into());
         }
         if kind != LightKind::Ambient {
@@ -1014,7 +1078,7 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
                 root.children.push(model_material_options(&mut ids, false).into());
             }
             LayerSource::Blender { .. } => {
-                root.children.push(blender_options(&mut ids).into());
+                root.children.push(blender_layer_options(&mut ids).into());
             }
             _ if source.is_av() => root.children.push(material_options(&mut ids).into()),
             _ => {}
@@ -1036,7 +1100,7 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
     }
     let out = duration.map(|d| d.min(comp.duration)).unwrap_or(comp.duration);
     // Two-node cameras and spot/parallel lights aim at their Point of Interest.
-    let auto_orient = if matches!(source, LayerSource::Camera | LayerSource::Light { kind: LightKind::Spot | LightKind::Parallel }) {
+    let auto_orient = if matches!(source, LayerSource::Camera | LayerSource::Light { kind: LightKind::Spot | LightKind::Parallel | LightKind::Area }) {
         crate::AutoOrient::TowardsPointOfInterest
     } else {
         crate::AutoOrient::Off
@@ -1063,6 +1127,12 @@ pub fn layer(project: &mut Project, comp: &Comp, name: &str, source: LayerSource
         environment: false,
         environment_background: false,
         proxy: None,
+        group_folder: false,
+        group_collapsed: false,
+        group_id: None,
+        group_renderer: None,
+        group_layer_order_3d: false,
+        pinned_top: false,
         auto_orient,
         props: root,
     }

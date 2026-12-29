@@ -731,7 +731,7 @@ fn lights(ctx: &EvalCtx, lin: bool) -> (Vec<Light>, [f32; 3], Option<EnvLight>) 
     let mut ambient = [0.0f32; 3];
     let mut env = None;
     let l = |v: f32| if lin { v } else { srgb_to_linear(v) };
-    for layer in ctx.comp.layers.iter().filter(|l| l.is_light() && l.switches.video && l.is_active_at(ctx.time)) {
+    for layer in ctx.comp.layers.iter().filter(|l| l.is_light() && ctx.comp.effective_video(l) && l.is_active_at(ctx.time)) {
         let LayerSource::Light { kind } = layer.source else { continue };
         let Some(g) = layer.props.sub("lightOptions") else { continue };
         let k = (ctx.f(layer, g, "intensity", 100.0) / 100.0) as f32;
@@ -1052,9 +1052,10 @@ fn collapsed_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, colla
     let any_solo = nctx.comp.any_solo();
     for l in nctx.comp.layers.iter().rev() {
         if !l.is_active_at(t)
+            || !nctx.comp.effective_video(l)
             || l.is_light()
             || matches!(l.source, LayerSource::Camera)
-            || (any_solo && !l.switches.solo)
+            || (any_solo && !nctx.comp.effective_solo(l))
             || (!sub.opts.guides && l.switches.guide)
         {
             continue;

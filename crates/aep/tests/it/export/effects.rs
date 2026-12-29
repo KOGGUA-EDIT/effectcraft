@@ -261,7 +261,8 @@ fn edited_parameters_and_keys_no_fixture_has() {
     assert_eq!(amount.iter().map(|k| (k.0, k.1[0], k.2)).collect::<Vec<_>>(), vec![(0, 10.0, (1, 3)), (51_200, 90.0, (1, 1))]);
     // And back.
     let q = import_bytes(&r.bytes);
-    assert_eq!(effect_values(&p).into_iter().filter(|v| v.2 == "My Tint").count(), 3);
+    // Tint's three parameters and Effect Opacity.
+    assert_eq!(effect_values(&p).into_iter().filter(|v| v.2 == "My Tint").count(), 4);
     assert_eq!(
         effect_values(&p)
             .into_iter()
@@ -717,4 +718,24 @@ fn mesh_handles_moved_on_their_own_survive_the_round_trip() {
         }
     }
     assert!(found);
+}
+
+#[test]
+fn mask_references_are_reported_also_on_an_effect_that_is_not_written() {
+    let mut p = import_bytes(&fixture!("356-fx-tint-default.aep"));
+    let c = p.items.values().find(|i| matches!(i.kind, ItemKind::Comp(_))).map(|i| i.id).expect("comp");
+    let mut next = p.next_id;
+    with_layer(&mut p, c, 0, |l| {
+        let ids = &mut effectcraft_project::build::Ids(&mut next);
+        let fx = l.props.sub_mut("effects").expect("effects");
+        let grading = effectcraft_effects::find("ec.color.lumetri").expect("Color Grading");
+        fx.children.push(effectcraft_effects::instantiate(grading, ids, "Color Grading", [100.0, 100.0]).into());
+        for g in fx.children.iter_mut().filter_map(Node::as_group_mut) {
+            effectcraft_project::effect_masks::add(g, ids, 0);
+        }
+    });
+    p.next_id = next;
+    let r = export_all(&p);
+    let lost: Vec<_> = r.report.losses.iter().flat_map(|l| &l.details).filter(|d| d.contains("mask references")).collect();
+    assert_eq!(lost.len(), 2, "{:?}", r.report.losses);
 }

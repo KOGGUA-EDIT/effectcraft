@@ -47,6 +47,7 @@ impl EffectcraftApp {
             workspace_store,
             tokens: Tokens::for_kind(Default::default()),
             scriptui_translations: Default::default(),
+            effect_param_translations: Default::default(),
             auto: Default::default(),
             frames: Frames::default(),
             playback: Playback::default(),
@@ -127,7 +128,11 @@ impl EffectcraftApp {
             project_watcher: None,
             project_reload_pending: None,
             lut_watcher: None,
+            progress_wake_registered: false,
             lut_generation: effectcraft_engine::lut_reload::generation(),
+            blender_stamp: 0,
+            blender_sync_hashes: Default::default(),
+            blender_last_push: Default::default(),
             purges: 0,
             device_lost_close: None,
             dialog_answers: std::sync::mpsc::channel(),
@@ -157,6 +162,7 @@ impl EffectcraftApp {
             window_title: String::new(),
             template_thumbs: Default::default(),
             template_list: None,
+            editor_sessions: Default::default(),
             updates_rt: updates_ui::Runtime::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
             framework_host: crate::framework::host(),
@@ -191,10 +197,19 @@ impl EffectcraftApp {
     pub fn agents(&self) -> Option<&crate::agents::Agents> {
         self.agents.as_ref()
     }
+
+    /// Signal frame workers to stop accepting new jobs and cancel active ones without blocking
+    /// (called before stopping external helpers so exit cannot deadlock on a busy helper).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_exit(&self) {
+        self.editor_sessions.close_all_shared();
+        self.frames.begin_shutdown();
+    }
 }
 
 impl eframe::App for EffectcraftApp {
     fn on_exit(&mut self) {
+        self.editor_sessions.close_all();
         #[cfg(not(target_arch = "wasm32"))]
         self.session.discard_timeline_exports();
         // The frame workers must be off the GPU before `main` returns (see `Frames::shutdown`).

@@ -225,10 +225,26 @@ fn apply_light(l: &mut Layer, p: &Value, t: Tick, cmd: &str) -> Result<()> {
     if let Some(c) = color_p(p, "color") {
         set_at(l, "lightOptions/color", t, KV::Color([c[0] as f64, c[1] as f64, c[2] as f64, 1.0]));
     }
-    for k in ["intensity", "coneAngle", "coneFeather", "radius", "falloffDistance", "shadowDarkness", "shadowDiffusion"] {
+    for k in ["intensity", "coneAngle", "coneFeather", "radius", "falloffDistance", "shadowDarkness", "shadowDiffusion", "size", "sizeY", "spread"] {
         if let Some(v) = f_p(p, k) {
             set_at(l, &format!("lightOptions/{k}"), t, KV::Scalar(v));
         }
+    }
+    if let Some(sh) = p.get("shape") {
+        let i = match sh {
+            Value::Number(n) => n.as_u64().map(|v| v as u32),
+            Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "rectangle" | "rect" => Some(0),
+                "square" => Some(1),
+                "disk" => Some(2),
+                "ellipse" => Some(3),
+                _ => None,
+            },
+            _ => None,
+        }
+        .filter(|i| *i <= 3)
+        .ok_or_else(|| bad(cmd, "shape: Rectangle|Square|Disk|Ellipse"))?;
+        set_at(l, "lightOptions/shape", t, KV::Enum(i));
     }
     if let Some(v) = b_p(p, "castsShadows") {
         set_at(l, "lightOptions/castsShadows", t, KV::Bool(v));
@@ -267,9 +283,9 @@ fn new_light(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let kind = match p.get("kind").or_else(|| p.get("type")) {
-        Some(_) => {
-            light_kind_p(p, "kind").or_else(|| light_kind_p(p, "type")).ok_or_else(|| bad("layer.newLight", "kind: Parallel|Spot|Point|Ambient|Environment"))?
-        }
+        Some(_) => light_kind_p(p, "kind")
+            .or_else(|| light_kind_p(p, "type"))
+            .ok_or_else(|| bad("layer.newLight", "kind: Parallel|Spot|Point|Area|Ambient|Environment"))?,
         None => LightKind::Spot,
     };
     let name = str_p(p, "name").unwrap_or("Light 1").to_string();
@@ -296,7 +312,7 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(
             light_kind_p(p, "kind")
                 .or_else(|| light_kind_p(p, "type"))
-                .ok_or_else(|| bad("layer.lightSettings", "kind: Parallel|Spot|Point|Ambient|Environment"))?,
+                .ok_or_else(|| bad("layer.lightSettings", "kind: Parallel|Spot|Point|Area|Ambient|Environment"))?,
         ),
         None => None,
     };
@@ -322,6 +338,10 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
                 "lightOptions/color",
                 "lightOptions/coneAngle",
                 "lightOptions/coneFeather",
+                "lightOptions/shape",
+                "lightOptions/size",
+                "lightOptions/sizeY",
+                "lightOptions/spread",
                 "lightOptions/falloff",
                 "lightOptions/radius",
                 "lightOptions/falloffDistance",
@@ -654,7 +674,9 @@ fn scene_layers(comp: &Comp, t: Tick) -> Vec<LayerId> {
     let any_solo = comp.any_solo();
     comp.layers
         .iter()
-        .filter(|l| l.is_active_at(t) && l.switches.three_d && l.switches.video && !l.switches.guide && l.source.is_av() && (!any_solo || l.switches.solo))
+        .filter(|l| {
+            l.is_active_at(t) && l.switches.three_d && comp.effective_video(l) && !l.switches.guide && l.source.is_av() && (!any_solo || comp.effective_solo(l))
+        })
         .map(|l| l.id)
         .collect()
 }
@@ -1020,7 +1042,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Light...",
             ["Layer", "New"],
             Some("Cmd+Alt+Shift+L"),
-            "{kind?: Parallel|Spot|Point|Ambient|Environment (default Spot; Environment lights and reflects from an equirectangular image layer: prop.set its lightOptions/source to that layer's id, or leave it empty for the comp's Environment Layer or a flat default environment of its colour and intensity, see layer.environment; an Environment light switches a Classic 3D comp to Advanced 3D), name?, color?, intensity?, coneAngle?, coneFeather?, falloff?: None|Smooth|Inverse Square Clamped, radius?, falloffDistance?, castsShadows?, shadowDarkness?, shadowDiffusion?, position? [x,y,z], poi? [x,y,z]}",
+            "{kind?: Parallel|Spot|Point|Area|Ambient|Environment (default Spot; Area adds shape?: Rectangle|Square|Disk|Ellipse, size?, sizeY?, spread?; Environment lights and reflects from an equirectangular image layer: prop.set its lightOptions/source to that layer's id, or leave it empty for the comp's Environment Layer or a flat default environment of its colour and intensity, see layer.environment; an Environment light switches a Classic 3D comp to Advanced 3D), name?, color?, intensity?, coneAngle?, coneFeather?, shape?, size?, sizeY?, spread?, falloff?: None|Smooth|Inverse Square Clamped, radius?, falloffDistance?, castsShadows?, shadowDarkness?, shadowDiffusion?, position? [x,y,z], poi? [x,y,z]}",
             has_comp,
             new_light
         ),
@@ -1056,7 +1078,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Light Settings...",
             [],
             None,
-            "{layer?, name?, kind?: Parallel|Spot|Point|Ambient|Environment (changing to Environment switches a Classic 3D comp to Advanced 3D), color?, intensity?, coneAngle?, coneFeather?, falloff?, radius?, falloffDistance?, castsShadows?, shadowDarkness?, shadowDiffusion?, position?, poi?}",
+            "{layer?, name?, kind?: Parallel|Spot|Point|Area|Ambient|Environment (changing to Environment switches a Classic 3D comp to Advanced 3D), color?, intensity?, coneAngle?, coneFeather?, shape?, size?, sizeY?, spread?, falloff?, radius?, falloffDistance?, castsShadows?, shadowDarkness?, shadowDiffusion?, position?, poi?}",
             has_comp,
             light_settings
         ),

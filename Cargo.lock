@@ -3358,6 +3358,7 @@ dependencies = [
  "bytemuck",
  "effectcraft-effects",
  "log",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
 ]
@@ -3707,6 +3708,7 @@ dependencies = [
  "effectcraft-color",
  "effectcraft-engine",
  "effectcraft-gpu",
+ "effectcraft-helper-host",
  "effectcraft-host",
  "effectcraft-keyframe",
  "effectcraft-media",

@@ -787,6 +787,7 @@ fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
             urgent: false,
             background: true,
             remote: false,
+            thread: None,
         });
         q.running_cancels.push(RunningCancel {
             key: FrameKey { comp: 1, ..key(1, 6, 0) },
@@ -794,6 +795,7 @@ fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
             urgent: false,
             background: false,
             remote: false,
+            thread: None,
         });
         q.running_cancels.push(RunningCancel {
             key: FrameKey { comp: 1, ..key(1, 7, 0) },
@@ -801,6 +803,7 @@ fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
             urgent: true,
             background: false,
             remote: false,
+            thread: None,
         });
         q.running_cancels.push(RunningCancel {
             key: FrameKey { comp: 1, ..key(1, 8, 0) },
@@ -808,6 +811,7 @@ fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
             urgent: false,
             background: false,
             remote: true,
+            thread: None,
         });
     }
     f.focus_comp(Some(b));
@@ -833,6 +837,7 @@ fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
         urgent: false,
         background: false,
         remote: false,
+        thread: None,
     });
     f.focus_comp(Some(b));
     assert_eq!(f.inflight(), 1);
@@ -889,7 +894,7 @@ fn a_viewer_request_takes_a_background_frame_out_of_the_background() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(running);
-        q.running_cancels.push(RunningCancel { key: running, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: running, cancel: cancel.clone(), urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(running);
     f.request_urgent(&src, running, ItemId(1), Tick::ZERO, RenderOpts::default());
@@ -917,7 +922,7 @@ fn a_viewer_request_does_not_make_a_running_prefetch_frame_urgent() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(shown);
-        q.running_cancels.push(RunningCancel { key: shown, cancel: cancel.clone(), urgent: false, background: false, remote: false });
+        q.running_cancels.push(RunningCancel { key: shown, cancel: cancel.clone(), urgent: false, background: false, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(shown);
     f.request_urgent(&src, shown, a, Tick::ZERO, RenderOpts::default());
@@ -1020,7 +1025,7 @@ fn a_viewer_request_requeues_a_called_off_render() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(k);
-        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(k);
     f.focus_comp(Some(b));
@@ -1067,7 +1072,7 @@ fn another_comps_viewer_frame_drops_the_called_off_replacement() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(k);
-        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(k);
     f.focus_comp(Some(b));
@@ -1098,7 +1103,7 @@ fn an_urgent_frame_forgets_a_finished_replacements_key() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(k);
-        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(k);
     f.focus_comp(Some(b));
@@ -1137,7 +1142,7 @@ fn another_time_of_the_comp_retires_a_demoted_replacement() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(k);
-        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(k);
     f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
@@ -1170,7 +1175,7 @@ fn release_schedules_pending_replacement_even_without_another_request() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(k);
-        q.running_cancels.push(RunningCancel { key: k, cancel, urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: k, cancel, urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(k);
     f.request_urgent(&src, k, cid, effectcraft_engine::time::FrameRate::FPS_30.tick_of(1), RenderOpts::default());
@@ -1197,7 +1202,7 @@ fn release_schedules_pending_replacement_even_without_another_request() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(bg);
-        q.running_cancels.push(RunningCancel { key: bg, cancel, urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: bg, cancel, urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(bg);
     f.request_background(&src, bg, a, Tick::ZERO, RenderOpts::default());
@@ -1256,7 +1261,7 @@ fn a_published_frame_drops_its_replacement() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(k);
-        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+        q.running_cancels.push(RunningCancel { key: k, cancel: cancel.clone(), urgent: false, background: true, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().insert(k);
     f.focus_comp(Some(b));
@@ -1295,6 +1300,7 @@ fn a_playing_preview_drops_the_other_comps_frames() {
             urgent: false,
             background: true,
             remote: false,
+            thread: None,
         });
         q.running_cancels.push(RunningCancel {
             key: FrameKey { comp: 1, ..key(1, 1, 0) },
@@ -1302,6 +1308,7 @@ fn a_playing_preview_drops_the_other_comps_frames() {
             urgent: false,
             background: true,
             remote: false,
+            thread: None,
         });
         q.running_cancels.push(RunningCancel {
             key: FrameKey { comp: 1, scale: 500, ..key(1, 9, 0) },
@@ -1309,6 +1316,7 @@ fn a_playing_preview_drops_the_other_comps_frames() {
             urgent: false,
             background: true,
             remote: false,
+            thread: None,
         });
         q.running_cancels.push(RunningCancel {
             key: FrameKey { comp: 2, ..key(1, 4, 0) },
@@ -1316,6 +1324,7 @@ fn a_playing_preview_drops_the_other_comps_frames() {
             urgent: false,
             background: false,
             remote: false,
+            thread: None,
         });
     }
     f.set_playhead(Some(playhead(3, false)));
@@ -1347,9 +1356,9 @@ fn export_suspension_drops_non_urgent_replacements_and_keeps_urgent_ones() {
     {
         let mut q = f.queue.lock().unwrap();
         q.running.insert(ka);
-        q.running_cancels.push(RunningCancel { key: ka, cancel: cancel_a, urgent: false, background: false, remote: false });
+        q.running_cancels.push(RunningCancel { key: ka, cancel: cancel_a, urgent: false, background: false, remote: false, thread: None });
         q.running.insert(kb);
-        q.running_cancels.push(RunningCancel { key: kb, cancel: cancel_b, urgent: false, background: false, remote: false });
+        q.running_cancels.push(RunningCancel { key: kb, cancel: cancel_b, urgent: false, background: false, remote: false, thread: None });
     }
     f.inflight.lock().unwrap().extend([ka, kb]);
 
@@ -4829,4 +4838,38 @@ fn preview_pool_threads_have_room_for_a_deep_frame() {
     let pool = preview_pool(1).build().expect("a preview pool");
     let sum = pool.install(|| recurse(std::hint::black_box(768)));
     assert!(sum > 0, "the deep frame finished");
+}
+
+#[test]
+fn active_helper_progress_is_not_cancelled_by_scrub_but_is_cancelled_by_shutdown() {
+    use effectcraft_engine::effects::plugin::{clear_plugin_progress, register_progress_thread, set_plugin_progress, unregister_progress_thread};
+
+    let f = Frames::default();
+    let cid = ItemId(1);
+    let k_running = FrameKey { comp: cid.0, ..key(1, 0, 0) };
+    let k_scrub = FrameKey { comp: cid.0, ..key(1, 1, 0) };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let inst = 0xfeed_beef_u64;
+    let me = std::thread::current().id();
+
+    register_progress_thread(inst, me);
+    set_plugin_progress(inst, 1, 94, Some("AI 预缓存中".into()));
+
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(k_running);
+        q.running_cancels.push(RunningCancel { key: k_running, cancel: Arc::clone(&cancel), urgent: true, background: false, remote: false, thread: Some(me) });
+    }
+
+    // Scrubbing to another frame must not cancel the job whose thread has active helper progress.
+    let src = idle_source();
+    f.request_urgent(&src, k_scrub, cid, Tick::from_seconds_f64(1.0 / 30.0), RenderOpts::default());
+    assert!(!cancel.load(Ordering::Relaxed), "active helper progress job survived scrub");
+
+    // Explicit shutdown still cancels every running job unconditionally.
+    f.begin_shutdown();
+    assert!(cancel.load(Ordering::Relaxed), "shutdown cancels active helper progress job");
+
+    clear_plugin_progress(inst);
+    unregister_progress_thread(inst, me);
 }

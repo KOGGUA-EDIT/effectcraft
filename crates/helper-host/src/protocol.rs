@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use effectcraft_effects::plugin::{PluginManifest, UiDrawOp, UiEvent, UiEventResponse};
+use effectcraft_effects::plugin::{EditorImageRef, PluginManifest, UiDrawOp, UiEvent, UiEventResponse};
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this build speaks. A helper that answers `hello` with another version
@@ -61,6 +61,25 @@ impl ImageRef {
     }
 }
 
+impl From<EditorImageRef> for ImageRef {
+    fn from(r: EditorImageRef) -> Self {
+        ImageRef { offset: r.offset, width: r.width, height: r.height, origin: r.origin, scale: r.scale }
+    }
+}
+
+impl From<ImageRef> for EditorImageRef {
+    fn from(r: ImageRef) -> Self {
+        EditorImageRef { offset: r.offset, width: r.width, height: r.height, origin: r.origin, scale: r.scale }
+    }
+}
+
+/// A raw byte slice inside the frame exchange file (used for large plug-in cache pool entries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub offset: u64,
+    pub len: u64,
+}
+
 /// One render of one effect instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderRequest {
@@ -108,6 +127,14 @@ pub enum Request {
     Image { image: Option<ImageRef> },
     /// The answer to [`Reply::ParamsAt`]: flattened values and texts, or `None`.
     Params { values: Option<(Vec<f64>, Vec<String>)> },
+    /// The answer to [`Reply::CacheGet`]: blob location in the exchange file, or `None`.
+    CacheHit { blob: Option<BlobRef> },
+    /// The answer to [`Reply::CacheAlloc`]: reserved exchange-file slice, or `None`.
+    CacheSlot { blob: Option<BlobRef> },
+    /// The answer to [`Reply::CachePut`] / [`Reply::CacheClear`].
+    CacheStored { ok: bool },
+    /// The answer to [`Reply::CacheDeriveKey`]: 32-char lowercase hex key, or `None`.
+    CacheKey { key: Option<String> },
     /// The effect instance is gone; the helper may free what it keeps for it. No reply.
     Destroy { instance: u64 },
     /// Optional vector drawing callback for a `custom_ui` parameter → [`Reply::UiDraw`].
@@ -148,6 +175,28 @@ pub enum Request {
         #[serde(default)]
         texts: Vec<String>,
     },
+    /// Launch a standalone external editor window connected over its own per-session IPC endpoint
+    /// and frame exchange file → [`Reply::EditorOpened`]. The helper must spawn the editor
+    /// process/thread and reply immediately without blocking the main pipe.
+    OpenEditor {
+        session_id: String,
+        ipc_addr: String,
+        auth_token: String,
+        exchange_path: String,
+        effect: String,
+        param_id: String,
+        time: f64,
+        title: String,
+        state: String,
+        flat: Vec<f64>,
+        #[serde(default)]
+        texts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<ImageRef>,
+        layer_size: [f64; 2],
+        comp_size: [f64; 2],
+        fps: f64,
+    },
     /// Heartbeat → [`Reply::Pong`].
     Ping,
     /// Exit. No reply. (Closing stdin means the same.)
@@ -165,6 +214,9 @@ pub struct RemoteEffect {
     /// Whether the effect provides `custom_ui` callbacks (`ui_draw` / `ui_pixels` / `ui_event`).
     #[serde(default)]
     pub custom_ui: bool,
+    /// Whether the effect supports launching a standalone external editor (`open_editor`).
+    #[serde(default)]
+    pub external_editor: bool,
 }
 
 /// Helper → EffectCraft.
@@ -202,6 +254,45 @@ pub enum Reply {
     ParamsAt {
         time: f64,
     },
+    /// During a render: look up an entry in a declared plug-in cache pool.
+    CacheGet {
+        pool: String,
+        key: String,
+    },
+    /// During a render: reserve a slice in the exchange file to upload a large cache blob.
+    CacheAlloc {
+        len: u64,
+    },
+    /// During a render: store an entry in a declared plug-in cache pool (either inline `data_b64`
+    /// or `blob` in the exchange file).
+    CachePut {
+        pool: String,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_b64: Option<String>,
+        #[serde(default)]
+        cost_us: u64,
+    },
+    /// During a render: clear RAM entries belonging to a declared plug-in cache pool.
+    CacheClear {
+        pool: String,
+    },
+    /// During a render: derive a deterministic 16-byte key (returned as 32 hex chars).
+    CacheDeriveKey {
+        pool: String,
+        #[serde(default)]
+        extra: String,
+    },
+    /// During a render: one-way progress notification (no reply from EffectCraft).
+    Progress {
+        instance: u64,
+        done: u64,
+        total: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     /// The render finished; the result is in the request's frame.
     Done,
     UiDraw {
@@ -214,11 +305,38 @@ pub enum Reply {
     UiEvent {
         response: UiEventResponse,
     },
+    /// Answer to [`Request::OpenEditor`]: the external editor has been spawned.
+    EditorOpened {
+        session_id: String,
+    },
     /// The request failed (the helper keeps running).
     Error {
         message: String,
     },
     Pong,
+}
+
+/// Zero-dependency lowercase hex encoder for binary cache keys/salts.
+pub fn hex_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Zero-dependency hex decoder for binary cache keys/salts.
+pub fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
+    if !input.len().is_multiple_of(2) {
+        return Err("invalid hex length".into());
+    }
+    let mut out = Vec::with_capacity(input.len() / 2);
+    for i in (0..input.len()).step_by(2) {
+        let pair = input.get(i..i + 2).ok_or_else(|| "invalid hex slice".to_string())?;
+        out.push(u8::from_str_radix(pair, 16).map_err(|_| "invalid hex byte".to_string())?);
+    }
+    Ok(out)
 }
 
 /// Zero-dependency standard base64 encoder for `custom_ui` RGBA8 pixel buffers.
@@ -256,8 +374,8 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for q in clean.chunks_exact(4) {
-        let (a, b, c, d) = (q[0], q[1], q[2], q[3]);
+    for q in clean.as_chunks::<4>().0 {
+        let [a, b, c, d] = *q;
         let v0 = val(a).ok_or_else(|| "invalid base64 byte".to_string())?;
         let v1 = val(b).ok_or_else(|| "invalid base64 byte".to_string())?;
         let v2 = if c == b'=' { 0 } else { val(c).ok_or_else(|| "invalid base64 byte".to_string())? };
@@ -308,9 +426,82 @@ mod tests {
     }
 
     #[test]
+    fn progress_reply_parses_with_and_without_message() {
+        let with_msg = r#"@ec-helper {"op":"progress","instance":7,"done":12,"total":120,"message":"AI 预缓存中 (12/120)"}"#;
+        assert_eq!(
+            parse_reply(with_msg).unwrap().unwrap(),
+            Reply::Progress { instance: 7, done: 12, total: 120, message: Some("AI 预缓存中 (12/120)".into()) }
+        );
+        let without_msg = r#"@ec-helper {"op":"progress","instance":9,"done":0,"total":0}"#;
+        assert_eq!(parse_reply(without_msg).unwrap().unwrap(), Reply::Progress { instance: 9, done: 0, total: 0, message: None });
+        let round_trip = reply_line(&Reply::Progress { instance: 7, done: 5, total: 10, message: None }).unwrap();
+        assert!(!round_trip.contains("message"));
+        assert_eq!(parse_reply(&round_trip).unwrap().unwrap(), Reply::Progress { instance: 7, done: 5, total: 10, message: None });
+    }
+
+    #[test]
     fn image_sizes_are_checked() {
         let r = ImageRef { offset: 0, width: 4, height: 2, origin: [0.0; 2], scale: 1.0 };
         assert_eq!(r.bytes(), Some(128));
         assert_eq!(ImageRef { width: u32::MAX, height: u32::MAX, ..r }.pixels(), None);
+    }
+
+    #[test]
+    fn protocol_version_and_legacy_remote_effect_stay_compatible() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        let legacy = r#"{"manifest":{"api":2,"id":"org.legacy.fx","name":"Legacy","category":"Test","params":[]},"padding":false}"#;
+        let parsed: RemoteEffect = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.custom_ui);
+        assert!(!parsed.external_editor);
+    }
+
+    #[test]
+    fn open_editor_request_and_reply_round_trip() {
+        let input = ImageRef { offset: 0, width: 16, height: 8, origin: [1.0, 2.0], scale: 0.5 };
+        let req = Request::OpenEditor {
+            session_id: "ed-1".into(),
+            ipc_addr: "unix:///tmp/ed-1.sock".into(),
+            auth_token: "deadbeef".into(),
+            exchange_path: "/dev/shm/ed-1.frames".into(),
+            effect: "org.test.looks".into(),
+            param_id: "editor".into(),
+            time: 1.25,
+            title: "Looks — Editor".into(),
+            state: "{}".into(),
+            flat: vec![0.5, 1.0],
+            texts: vec!["preset".into()],
+            input: Some(input),
+            layer_size: [1920.0, 1080.0],
+            comp_size: [1920.0, 1080.0],
+            fps: 24.0,
+        };
+        let line = request_line(&req).unwrap();
+        let decoded: Request = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(decoded, req);
+
+        let no_input = Request::OpenEditor {
+            session_id: "ed-1".into(),
+            ipc_addr: "unix:///tmp/ed-1.sock".into(),
+            auth_token: "deadbeef".into(),
+            exchange_path: "/dev/shm/ed-1.frames".into(),
+            effect: "org.test.looks".into(),
+            param_id: "editor".into(),
+            time: 1.25,
+            title: "Looks — Editor".into(),
+            state: "{}".into(),
+            flat: vec![0.5, 1.0],
+            texts: vec!["preset".into()],
+            input: None,
+            layer_size: [1920.0, 1080.0],
+            comp_size: [1920.0, 1080.0],
+            fps: 24.0,
+        };
+        let no_input_line = request_line(&no_input).unwrap();
+        assert!(!no_input_line.contains("\"input\""));
+        assert_eq!(serde_json::from_str::<Request>(no_input_line.trim()).unwrap(), no_input);
+
+        let reply = Reply::EditorOpened { session_id: "ed-1".into() };
+        let reply_s = reply_line(&reply).unwrap();
+        assert_eq!(parse_reply(&reply_s).unwrap().unwrap(), reply);
     }
 }

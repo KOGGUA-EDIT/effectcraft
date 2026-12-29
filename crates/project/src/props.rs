@@ -61,6 +61,12 @@ pub enum ParamUi {
         height: f32,
         #[serde(default)]
         expanded: bool,
+        #[serde(default = "yes")]
+        popout: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        popout_size: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        external_editor: bool,
     },
     /// Not shown in Effect Controls / the timeline (internal data).
     Hidden,
@@ -68,6 +74,10 @@ pub enum ParamUi {
 
 fn default_custom_ui_height() -> f32 {
     160.0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Expression attached to a property.
@@ -110,6 +120,10 @@ pub struct Property {
     /// Can't be keyframed (header-like values, e.g. Mask Mode). Shown without a stopwatch.
     #[serde(default)]
     pub static_only: bool,
+    /// Optional UI-to-backend scale factor (e.g. `100.0` displays a `0.0..1.0` Blender value
+    /// as `0..100%` on the timeline and divides back by `100.0` when sent to Blender).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_scale: Option<f64>,
 }
 
 impl Property {
@@ -129,10 +143,17 @@ impl Property {
             two_d_only: false,
             shown_dims: 0,
             static_only: false,
+            value_scale: None,
         }
     }
     pub fn with_ui(mut self, ui: ParamUi) -> Property {
         self.ui = ui;
+        self
+    }
+    pub fn with_value_scale(mut self, scale: f64) -> Property {
+        if scale.is_finite() && scale.abs() > 1e-12 && (scale - 1.0).abs() > 1e-12 {
+            self.value_scale = Some(scale);
+        }
         self
     }
     pub fn spatial(mut self) -> Property {

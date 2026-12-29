@@ -305,7 +305,9 @@ impl EffectcraftApp {
         let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
         self.waveforms.observe(&self.session.project, ctx, self.session.script_ui.project_epoch, reloads);
         // Preview workers share the export's GPU, but are outside its in-flight limit.
-        self.frames.suspend_background(self.session.is_rendering());
+        // Also pause background idle/prefetch caching while a helper reports active progress so
+        // competing renders do not pile onto the helper.
+        self.frames.suspend_background(self.session.is_rendering() || effectcraft_engine::effects::plugin::has_active_progress());
         // The compositor exists before the first paint and while hidden (device-loss handling
         // must run there too).
         self.init_gpu(ctx, frame);
@@ -327,6 +329,7 @@ impl EffectcraftApp {
         let language = crate::i18n::language(self);
         crate::i18n::set_current(language);
         crate::i18n::external::sync_current(language, self.session.config.as_deref());
+        self.effect_param_translations.sync_current(language, self.session.config.as_deref());
         // #1089: a font-menu rescan runs off the UI thread. Poll it on the logic tick so the
         // status and the menu update even when the window is not painting.
         crate::panels::text_panels::poll_font_rescan(self, ctx);
@@ -462,6 +465,7 @@ impl EffectcraftApp {
             || !self.input_waiters.is_empty()
             || self.pending_screenshots.iter().any(|s| s.slot.is_none())
             || self.script_file_dialog_waits()
+            || self.editor_sessions.has_pending()
             || (self.playback.playing && child_viewports);
         if paint {
             self.request_hidden_paint(ctx);
@@ -496,6 +500,7 @@ impl EffectcraftApp {
         let language = crate::i18n::language(self);
         crate::i18n::set_current(language);
         crate::i18n::external::sync_current(language, self.session.config.as_deref());
+        self.effect_param_translations.sync_current(language, self.session.config.as_deref());
         if (!self.styled || self.styled_language != language) && self.synthetic_in_flight {
             // The install needs a pass that draws nothing, but this pass has already applied a
             // synthetic batch: defer the theme/font install by one pass instead of dropping the
@@ -639,6 +644,7 @@ impl EffectcraftApp {
         self.apply_prefs(&ctx);
         // Video Preview is a second viewport: only a real pass can update it.
         prefs_live::frame(self, &ctx);
+        panels::effect_controls::poll_editor_sessions(self, &ctx);
         panels::effect_controls::draw_popouts(self, &ctx);
         self.auto.begin_frame();
         panels::viewer_tools::clear_sample_source(&ctx);
@@ -865,6 +871,167 @@ impl EffectcraftApp {
         self.tick_footage_reload(ctx);
         self.tick_project_reload(ctx);
         self.tick_lut_files(ctx);
+        self.tick_blender_live(ctx);
+    }
+
+    /// Keep Blender `.blend` caches invalidated on save, drain Live Link transform updates from
+    /// open Blender GUIs, and push EffectCraft transform / custom-property edits back live.
+    fn tick_blender_live(&mut self, ctx: &egui::Context) {
+        use effectcraft_engine::project::{ItemId, LayerSource};
+        use effectcraft_engine::render::EvalCtx;
+        use effectcraft_engine::render::three_d::blender::{blender_matrix_to_ec, decompose_ec_transform, live_sync_request};
+        use std::hash::{Hash, Hasher};
+
+        if self.session.footage.blender_backend().is_none() {
+            return;
+        }
+        let Some(cid) = self.session.active_comp_id() else { return };
+        if self.session.project.comp(cid).is_none() {
+            return;
+        }
+
+        let watched_entries = collect_watched_blends(&self.session.project, cid);
+        let watched: Vec<(u64, String)> = watched_entries.iter().map(|(_, lid, path)| (*lid, path.clone())).collect();
+        let (stamp, updates) = {
+            let Some(backend) = self.session.footage.blender_backend() else { return };
+            backend.register_watched_blends(&watched);
+            if watched.is_empty() {
+                self.blender_sync_hashes.clear();
+                self.blender_last_push.clear();
+                return;
+            }
+            (backend.cache_stamp(), backend.poll_live_updates())
+        };
+        if stamp != self.blender_stamp {
+            self.blender_stamp = stamp;
+            if let Some(dc) = &self.session.disk_cache {
+                let mut paths: Vec<&str> = watched.iter().map(|(_, p)| p.as_str()).collect();
+                paths.sort_unstable();
+                paths.dedup();
+                dc.drop_files(paths);
+            }
+            self.session.layer_cache.clear();
+            self.frames.clear();
+            ctx.request_repaint();
+        }
+
+        // Pull transform edits made inside open Blender GUIs (Transform Object mode only).
+        if !updates.is_empty() {
+            let proj_snap = self.session.project.clone();
+            let cur_time = self.session.time();
+            for upd in updates {
+                let Some((owner_cid, _, path)) = watched_entries.iter().find(|(_, lid, _)| *lid == upd.layer_id) else { continue };
+                let Some(m_bl) = upd.transform_matrix_bl else { continue };
+                let Some(owner_comp) = proj_snap.comp(*owner_cid) else { continue };
+                let Some(layer) = owner_comp.layer(effectcraft_engine::project::LayerId(upd.layer_id)) else { continue };
+                let ectx = EvalCtx::new(&proj_snap, *owner_cid, owner_comp, cur_time);
+                let g = layer.props.sub("blenderOptions");
+                let mode = g.and_then(|g| g.prop("transformMode")).map(|p| ectx.value(layer, p).as_enum()).unwrap_or(0);
+                if mode != 1 {
+                    continue;
+                }
+                let settings_g = owner_comp.blender_settings_layer().and_then(|s| s.props.sub("blenderOptions"));
+                let unit_scale = settings_g
+                    .and_then(|sg| sg.prop("unitScale").map(|p| ectx.value(owner_comp.blender_settings_layer().unwrap_or(layer), p).as_f64()))
+                    .or_else(|| g.and_then(|g| g.prop("unitScale")).map(|p| ectx.value(layer, p).as_f64()))
+                    .unwrap_or(0.01)
+                    .clamp(1e-6, 1000.0);
+                let world_ec = blender_matrix_to_ec(m_bl, owner_comp.width as f64, owner_comp.height as f64, unit_scale);
+                let local_ec = match layer.parent.and_then(|pid| owner_comp.layer(pid)).and_then(|p| ectx.world_matrix(p).inverse()) {
+                    Some(pinv) => pinv * world_ec,
+                    None => world_ec,
+                };
+                let (pos, orient, scale) = decompose_ec_transform(local_ec);
+                let _ = self.session.execute(
+                    "blender.applyLiveTransform",
+                    serde_json::json!({
+                        "comp": owner_cid.0,
+                        "layer": layer.id.0,
+                        "position": pos,
+                        "orientation": orient,
+                        "scale": scale,
+                    }),
+                );
+                // Re-hash after applying so the next push loop doesn't echo back to Blender.
+                if *owner_cid == cid
+                    && let Some(updated_comp) = self.session.project.comp(cid)
+                    && let Some(updated_layer) = updated_comp.layer(layer.id)
+                {
+                    let nctx = EvalCtx::new(&self.session.project, cid, updated_comp, self.session.time());
+                    let sync_req = live_sync_request(&nctx, updated_layer, path.clone());
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{sync_req:?}").hash(&mut h);
+                    self.blender_sync_hashes.insert(layer.id.0, h.finish());
+                }
+            }
+        }
+
+        // Push EffectCraft transform / camera / custom-prop changes to connected live Blender GUIs.
+        let now = ctx.input(|i| i.time);
+        let mut any_live = false;
+        let mut any_launching = false;
+        if let Some(backend) = self.session.footage.blender_backend()
+            && let Some(cur_comp) = self.session.project.comp(cid)
+        {
+            let ectx = EvalCtx::new(&self.session.project, cid, cur_comp, self.session.time());
+            for (owner_cid, lid, path) in &watched_entries {
+                let st = backend.live_status(*lid);
+                any_live |= st.connected;
+                any_launching |= st.launching;
+                if *owner_cid != cid {
+                    continue;
+                }
+                if !st.connected {
+                    self.blender_sync_hashes.remove(lid);
+                    continue;
+                }
+                let Some(layer) = cur_comp.layer(effectcraft_engine::project::LayerId(*lid)) else { continue };
+                let sync_req = live_sync_request(&ectx, layer, path.clone());
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                format!("{sync_req:?}").hash(&mut h);
+                let hash = h.finish();
+                let last_hash = self.blender_sync_hashes.get(lid).copied();
+                let last_push = self.blender_last_push.get(lid).copied().unwrap_or(0.0);
+                if last_hash != Some(hash) && (now - last_push >= 0.033 || last_push == 0.0) {
+                    self.blender_sync_hashes.insert(*lid, hash);
+                    self.blender_last_push.insert(*lid, now);
+                    backend.push_live_transform(sync_req);
+                }
+            }
+        }
+
+        if any_live || any_launching {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+
+        fn collect_watched_blends(project: &effectcraft_engine::project::Project, root_comp: ItemId) -> Vec<(ItemId, u64, String)> {
+            use effectcraft_engine::project::ItemKind;
+            let mut visited = std::collections::HashSet::new();
+            let mut stack = vec![root_comp];
+            let mut out = Vec::new();
+            while let Some(comp_id) = stack.pop() {
+                if !visited.insert(comp_id) {
+                    continue;
+                }
+                let Some(comp) = project.comp(comp_id) else { continue };
+                for l in &comp.layers {
+                    match l.source {
+                        LayerSource::Blender { item } => {
+                            if let Some(ItemKind::Footage(f)) = project.item(item).map(|i| &i.kind)
+                                && !f.path.is_empty()
+                            {
+                                out.push((comp_id, l.id.0, f.path.clone()));
+                            }
+                        }
+                        LayerSource::Comp { item } => stack.push(item),
+                        _ => {}
+                    }
+                }
+            }
+            out
+        }
     }
 
     /// A LUT file in use changed on disk (#3493): the frames kept were rendered with the old one.
@@ -872,6 +1039,11 @@ impl EffectcraftApp {
     /// The frame keys carry the generation ([`Self::frame_series`]), so the viewers show the
     /// frames rendered again, and a frame still rendering with the old LUT is never asked for.
     fn tick_lut_files(&mut self, ctx: &egui::Context) {
+        if !self.progress_wake_registered {
+            let progress_wake = ctx.clone();
+            effectcraft_engine::effects::plugin::set_progress_wake(std::sync::Arc::new(move || progress_wake.request_repaint()));
+            self.progress_wake_registered = true;
+        }
         if self.lut_watcher.is_none() {
             let wake = ctx.clone();
             self.lut_watcher = effectcraft_engine::lut_reload::Watcher::start(move || wake.request_repaint());

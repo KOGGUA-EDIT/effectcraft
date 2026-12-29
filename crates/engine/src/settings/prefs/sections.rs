@@ -137,6 +137,8 @@ page!(Appearance {
     ui_scale: u32 = 100,
     /// Subtle vertical gradient on panel headers, menu bar, tools bar, and effect headers.
     panel_gradients: bool = true,
+    /// Brightness of tree indentation guide lines in Effect Controls and Timeline, -1 (hidden) … 1 (brighter).
+    tree_guide_brightness: f64 = 0.0,
     /// Open Quick Apply in a compact bar by the pointer.
     quick_apply_at_pointer: bool = false,
     use_label_color_for_handles: bool = true,

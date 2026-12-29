@@ -39,6 +39,11 @@ impl Translations {
         *cache = Some(Cached { language, strings: Arc::clone(&strings) });
         strings
     }
+
+    /// Drop the cached ScriptUI translation pack so the next lookup re-reads from disk.
+    pub(crate) fn clear_cache(&self) {
+        self.cache.borrow_mut().take();
+    }
 }
 
 fn load(language: &str, config: Option<&dyn ConfigStore>) -> Arc<BTreeMap<String, String>> {

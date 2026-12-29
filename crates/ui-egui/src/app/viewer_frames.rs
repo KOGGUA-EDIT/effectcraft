@@ -192,9 +192,10 @@ impl EffectcraftApp {
     }
 
     /// The parts of a viewer frame's key the project does not hold (the Roto Brush model in use,
-    /// LUT files changed on disk, purged caches): every frame key the viewers ask for carries them.
+    /// LUT files changed on disk, Blender `.blend` / Live Link revisions, purged caches): every
+    /// frame key the viewers ask for carries them.
     fn key_stamps(&self) -> u64 {
-        self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp()
+        self.roto_model_stamp() ^ self.lut_stamp() ^ self.blender_key_stamp() ^ self.purge_stamp()
     }
 
     /// The frame the side pane at layout position `pos` of the view layout shows: frame `frame` of
@@ -253,6 +254,11 @@ impl EffectcraftApp {
     /// (the viewers show a frame again only when its key changes). 0 until a LUT file changes.
     fn lut_stamp(&self) -> u64 {
         self.lut_generation.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    /// Changes when a watched `.blend` file's metadata or a Live Link session revision moves.
+    fn blender_key_stamp(&self) -> u64 {
+        self.blender_stamp.wrapping_mul(0x517c_c1b7_2722_0a95)
     }
 
     /// Changes when the caches are purged (Event::PurgeCaches: footage reloaded, Purge): the

@@ -37,6 +37,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use serde::{Deserialize, Serialize};
 
+pub use crate::plugin_cache::{PluginCacheConfig, PluginCacheMode, PluginCachePoolSpec, PluginCacheStats};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, Params, RenderFn};
 
 /// The plug-in API version this build implements (manifests with API 1 or 2 are accepted).
@@ -129,6 +130,7 @@ pub enum PluginParamKind {
     },
     /// Interactive custom UI canvas (color wheels, curves, particle editors). Holds an optional
     /// opaque state string; renders via `EffectPlugin::{ui_pixels, ui_draw, ui_event}`.
+    #[serde(alias = "custom_ui")]
     CustomUi {
         #[serde(default)]
         default: String,
@@ -136,11 +138,21 @@ pub enum PluginParamKind {
         height: f32,
         #[serde(default)]
         expanded: bool,
+        #[serde(default = "default_true")]
+        popout: bool,
+        #[serde(default, rename = "popoutSize")]
+        popout_size: Option<[f32; 2]>,
+        #[serde(default, rename = "externalEditor")]
+        external_editor: bool,
     },
 }
 
 fn default_custom_ui_height() -> f32 {
     160.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Number of uniform samples a [`PluginParamKind::Curve`] channel flattens to (over `0.0..=1.0`),
@@ -237,8 +249,8 @@ pub struct PluginParam {
     /// Stable id (the property's match name; letters, digits, `_`).
     pub id: String,
     pub name: String,
-    /// API 2: the group / page path the parameter belongs to (`Advanced/Edges`). Hosts may
-    /// ignore it.
+    /// API 2: the twirl-down group path the parameter belongs to (`Advanced/Edges`). Hosts nest
+    /// the parameter in matching property groups (`/` separates levels).
     #[serde(default)]
     pub group: String,
     #[serde(flatten)]
@@ -364,6 +376,9 @@ pub struct PluginManifest {
     /// `ec_render_rows`.
     #[serde(default)]
     pub margin: u32,
+    /// Optional caching policy and named intermediate cache pool declarations.
+    #[serde(default)]
+    pub cache: PluginCacheConfig,
     #[serde(default)]
     pub params: Vec<PluginParam>,
 }
@@ -418,6 +433,7 @@ impl PluginManifest {
                 }
             }
         }
+        self.cache.validate(&self.id, &seen)?;
         Ok(())
     }
 
@@ -515,6 +531,25 @@ pub trait PluginHost {
     fn mask_paths(&self) -> Vec<crate::MaskShape> {
         Vec::new()
     }
+    /// Look up a cached blob in a declared pool (`PluginManifest::cache.pools`).
+    fn cache_get(&self, _pool: &str, _key: &[u8]) -> Option<Arc<[u8]>> {
+        None
+    }
+    /// Store a cached blob in a declared pool (`PluginManifest::cache.pools`). `cost_us` is the
+    /// approximate recomputation time in microseconds (0 uses the default per-byte estimate).
+    fn cache_put(&self, _pool: &str, _key: &[u8], _data: Vec<u8>, _cost_us: u64) -> bool {
+        false
+    }
+    /// Clear RAM entries belonging to a declared pool (scoped to the instance when `perInstance`).
+    fn cache_clear(&self, _pool: &str) {}
+    /// Derive a deterministic 16-byte cache key from the inputs declared in `pool`'s manifest spec.
+    fn cache_derive_key(&self, _pool: &str, _extra: &[u8]) -> Option<[u8; 16]> {
+        None
+    }
+    /// Whether the enclosing render has been called off (e.g. superseded scrub frame or shutdown).
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Pack `masks` (already in buffer pixels) into the flat `f64` array passed to a WebAssembly
@@ -549,6 +584,11 @@ pub fn flatten_mask_paths(masks: &[crate::MaskShape]) -> Vec<f64> {
         }
     }
     out
+}
+
+/// The [`PluginHost::instance_key`] for an effect group with `uid`, offset so it is never 0.
+pub fn instance_key_for_uid(uid: u64) -> u64 {
+    (1u64 << 32) | u64::from(uid as u32)
 }
 
 /// The [`PluginHost::instance_key`] of the effect `ctx` renders: its instance seed (stable per
@@ -631,6 +671,12 @@ pub trait EffectPlugin: Send + Sync {
     fn padding(&self, _params: &PluginParams, _time: f64, _scale: f64, _layer_size: [f64; 2], _instance_key: u64) -> u32 {
         0
     }
+    /// API 2: [`EffectPlugin::padding`] with host services (e.g. cancellation checks).
+    fn padding_v2(&self, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], host: &dyn PluginHost) -> u32 {
+        self.padding(params, time, scale, layer_size, host.instance_key())
+    }
+    /// Notify the plug-in that an applied effect instance has been removed.
+    fn destroy(&self, _instance: u64) {}
     /// API 2: [`EffectPlugin::render`] with host services. The default calls `render`. May be
     /// called from several threads at once.
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, _host: &dyn PluginHost) -> Result<(), String> {
@@ -641,6 +687,24 @@ pub trait EffectPlugin: Send + Sync {
     /// ABI 2 plug-ins return true.
     fn reads_other_times(&self) -> bool {
         false
+    }
+    /// Whether rendering reads its own parameters at times other than the current frame.
+    fn reads_param_history(&self) -> bool {
+        match self.manifest().cache.mode {
+            PluginCacheMode::Auto => self.manifest().api >= 2,
+            PluginCacheMode::Stateless | PluginCacheMode::TimeDependent => self.manifest().cache.reads_param_history,
+            PluginCacheMode::Temporal | PluginCacheMode::Uncached => true,
+        }
+    }
+    /// Bounded temporal frame radius around the current frame (`Some(0)` = current frame only,
+    /// `Some(r)` = at most `r` frames before/after, `None` = unknown, unbounded, or uncached).
+    fn temporal_radius(&self) -> Option<u32> {
+        match self.manifest().cache.mode {
+            PluginCacheMode::Auto => None,
+            PluginCacheMode::Stateless | PluginCacheMode::TimeDependent => (!self.manifest().cache.reads_param_history).then_some(0),
+            PluginCacheMode::Temporal => (!self.manifest().cache.reads_param_history).then_some(self.manifest().cache.temporal_radius).flatten(),
+            PluginCacheMode::Uncached => None,
+        }
     }
     /// Optional on-canvas viewer overlay primitives in layer effect space (#3741). Only called
     /// while the effect is selected in the Composition viewer and [`PluginManifest::overlay`] is
@@ -677,6 +741,16 @@ pub trait EffectPlugin: Send + Sync {
     /// Optional pointer / scroll event handler for a `custom_ui` parameter in Effect Controls.
     fn ui_event(&self, _param_id: &str, _params: &PluginParams, _time: f64, _state: &str, _event: &UiEvent) -> Result<UiEventResponse, String> {
         Ok(UiEventResponse::default())
+    }
+    /// Whether this plug-in supports launching an external standalone editor for `param_id`.
+    fn supports_external_editor(&self, param_id: &str) -> bool {
+        self.manifest().params.iter().any(|p| p.id == param_id && matches!(p.kind, PluginParamKind::CustomUi { external_editor: true, .. }))
+    }
+    /// Launch a standalone external editor window connected to the host over the per-session IPC
+    /// endpoint and frame exchange file named in `req`. Implementations must return promptly after
+    /// spawning the window/process without blocking the caller.
+    fn open_editor(&self, _req: &OpenEditorRequest) -> Result<(), String> {
+        Err("this plug-in does not provide an external editor".into())
     }
 }
 
@@ -994,6 +1068,43 @@ pub struct UiParamUpdate {
     pub value: serde_json::Value,
 }
 
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+/// An image reference inside an external editor session's frame exchange file.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditorImageRef {
+    pub offset: u64,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub origin: [f64; 2],
+    #[serde(default = "default_one_f64")]
+    pub scale: f64,
+}
+
+/// Request passed to [`EffectPlugin::open_editor`] to launch a standalone editor window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenEditorRequest {
+    pub session_id: String,
+    pub ipc_addr: String,
+    pub auth_token: String,
+    pub exchange_path: String,
+    pub param_id: String,
+    pub time: f64,
+    pub title: String,
+    pub state: String,
+    pub flat: Vec<f64>,
+    #[serde(default)]
+    pub texts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<EditorImageRef>,
+    pub layer_size: [f64; 2],
+    pub comp_size: [f64; 2],
+    pub fps: f64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiEventResponse {
     #[serde(default, rename = "setParams")]
@@ -1002,6 +1113,10 @@ pub struct UiEventResponse {
     pub cursor: Option<UiCursor>,
     #[serde(default)]
     pub repaint: bool,
+    #[serde(default, rename = "openPopout")]
+    pub open_popout: Option<bool>,
+    #[serde(default, rename = "openExternalEditor")]
+    pub open_external_editor: Option<bool>,
 }
 
 static SLOTS: [OnceLock<Arc<dyn EffectPlugin>>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
@@ -1051,6 +1166,142 @@ fn set_plugin_error(id: &str, error: Option<String>) {
     }
 }
 
+/// Live progress reported for an active plug-in / external helper effect instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginProgress {
+    pub done: u64,
+    pub total: u64,
+    pub message: Option<String>,
+}
+
+impl PluginProgress {
+    /// Progress fraction in `0.0..=1.0`, or `None` when `total == 0` (indeterminate).
+    pub fn fraction(&self) -> Option<f32> {
+        if self.total == 0 { None } else { Some(((self.done.min(self.total) as f64) / (self.total as f64)) as f32) }
+    }
+
+    /// Whether the reported progress reached or exceeded a non-zero total.
+    pub fn is_complete(&self) -> bool {
+        self.total > 0 && self.done >= self.total
+    }
+}
+
+type ProgressWake = Arc<dyn Fn() + Send + Sync>;
+
+fn render_progress() -> &'static RwLock<std::collections::HashMap<u64, PluginProgress>> {
+    static P: OnceLock<RwLock<std::collections::HashMap<u64, PluginProgress>>> = OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+fn progress_threads() -> &'static RwLock<std::collections::HashMap<u64, std::collections::HashMap<std::thread::ThreadId, u32>>> {
+    static T: OnceLock<RwLock<std::collections::HashMap<u64, std::collections::HashMap<std::thread::ThreadId, u32>>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Associate `thread` as currently executing plug-in instance `instance` (reference-counted for nesting).
+pub fn register_progress_thread(instance: u64, thread: std::thread::ThreadId) {
+    if let Ok(mut map) = progress_threads().write() {
+        *map.entry(instance).or_default().entry(thread).or_insert(0) += 1;
+    }
+}
+
+/// Remove one nested execution association between `instance` and `thread`.
+pub fn unregister_progress_thread(instance: u64, thread: std::thread::ThreadId) {
+    if let Ok(mut map) = progress_threads().write()
+        && let Some(threads) = map.get_mut(&instance)
+    {
+        if let Some(count) = threads.get_mut(&thread) {
+            if *count <= 1 {
+                threads.remove(&thread);
+            } else {
+                *count -= 1;
+            }
+        }
+        if threads.is_empty() {
+            map.remove(&instance);
+        }
+    }
+}
+
+/// Whether any plug-in / external helper instance currently reports active progress.
+pub fn has_active_progress() -> bool {
+    render_progress().read().is_ok_and(|m| !m.is_empty())
+}
+
+/// Whether `thread` is currently executing a plug-in instance with active progress.
+pub fn thread_has_active_progress(thread: std::thread::ThreadId) -> bool {
+    let Ok(active) = render_progress().read() else { return false };
+    if active.is_empty() {
+        return false;
+    }
+    let Ok(owners) = progress_threads().read() else { return false };
+    active.keys().any(|inst| owners.get(inst).is_some_and(|threads| threads.contains_key(&thread)))
+}
+
+fn progress_wake_slot() -> &'static RwLock<Option<ProgressWake>> {
+    static W: OnceLock<RwLock<Option<ProgressWake>>> = OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+/// Register a UI repaint callback invoked (throttled) when helper progress changes.
+pub fn set_progress_wake(wake: ProgressWake) {
+    if let Ok(mut w) = progress_wake_slot().write() {
+        *w = Some(wake);
+    }
+}
+
+fn notify_progress_wake(immediate: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const THROTTLE: Duration = Duration::from_millis(66);
+        static LAST_WAKE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+        let lock = LAST_WAKE.get_or_init(|| Mutex::new(None));
+        let now = Instant::now();
+        let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !immediate && last.is_some_and(|t| now.saturating_duration_since(t) < THROTTLE) {
+            return;
+        }
+        *last = Some(now);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = immediate;
+
+    let cb = progress_wake_slot().read().ok().and_then(|w| w.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+/// Current active progress of plug-in / helper instance `instance`, if any.
+pub fn plugin_progress(instance: u64) -> Option<PluginProgress> {
+    render_progress().read().ok()?.get(&instance).cloned()
+}
+
+/// Update active progress for plug-in / helper instance `instance`.
+pub fn set_plugin_progress(instance: u64, done: u64, total: u64, message: Option<String>) {
+    let progress = PluginProgress { done, total, message };
+    let is_complete = progress.is_complete();
+    let was_absent = match render_progress().write() {
+        Ok(mut m) => m.insert(instance, progress).is_none(),
+        Err(_) => return,
+    };
+    notify_progress_wake(was_absent || is_complete);
+}
+
+/// Clear active progress for plug-in / helper instance `instance`.
+pub fn clear_plugin_progress(instance: u64) {
+    let removed = match render_progress().write() {
+        Ok(mut m) => m.remove(&instance).is_some(),
+        Err(_) => return,
+    };
+    if removed {
+        notify_progress_wake(true);
+    }
+}
+
 /// The plug-in behind a registered effect id.
 pub fn plugin(id: &str) -> Option<Arc<dyn EffectPlugin>> {
     SLOTS.iter().filter_map(|s| s.get()).find(|p| p.manifest().id == id).cloned()
@@ -1059,11 +1310,111 @@ pub fn plugin(id: &str) -> Option<Arc<dyn EffectPlugin>> {
 /// Whether the registered plug-in `id` reads the layer at other times (its neighbouring frames),
 /// so the render cache must key its layer on the layer time.
 pub fn reads_other_times(id: &str) -> bool {
-    SLOTS.iter().filter_map(|s| s.get()).any(|p| p.manifest().id == id && p.reads_other_times())
+    SLOTS.iter().filter_map(|s| s.get()).any(|p| {
+        if p.manifest().id != id {
+            return false;
+        }
+        match p.manifest().cache.mode {
+            PluginCacheMode::Auto => p.reads_other_times(),
+            PluginCacheMode::Stateless | PluginCacheMode::TimeDependent => false,
+            PluginCacheMode::Temporal | PluginCacheMode::Uncached => true,
+        }
+    })
+}
+
+/// Whether the registered plug-in `id` depends on layer time directly (not just evaluated params).
+pub fn is_time_dependent(id: &str) -> bool {
+    SLOTS.iter().filter_map(|s| s.get()).any(|p| {
+        if p.manifest().id != id {
+            return false;
+        }
+        match p.manifest().cache.mode {
+            PluginCacheMode::Auto => p.reads_other_times(),
+            PluginCacheMode::Stateless => false,
+            PluginCacheMode::TimeDependent | PluginCacheMode::Temporal | PluginCacheMode::Uncached => true,
+        }
+    })
+}
+
+/// Whether the registered plug-in `id` reads its own parameters at other times.
+pub fn reads_param_history(id: &str) -> bool {
+    SLOTS.iter().filter_map(|s| s.get()).any(|p| p.manifest().id == id && p.reads_param_history())
+}
+
+/// Whether the registered plug-in `id` opted out of layer caching (`mode: "uncached"`).
+pub fn is_uncached(id: &str) -> bool {
+    SLOTS.iter().filter_map(|s| s.get()).any(|p| p.manifest().id == id && p.manifest().cache.mode == PluginCacheMode::Uncached)
+}
+
+/// The bounded temporal frame radius declared by registered plug-in `id` (`None` if unregistered,
+/// unbounded, or uncached).
+pub fn temporal_radius(id: &str) -> Option<u32> {
+    SLOTS.iter().filter_map(|s| s.get()).find(|p| p.manifest().id == id).and_then(|p| p.temporal_radius())
 }
 
 fn leak(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
+}
+
+/// Split a plug-in parameter's API 2 `group` path into trimmed, non-empty display segments.
+pub fn group_segments(group: &str) -> Vec<&str> {
+    group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// Convert a plug-in group display segment into a `PropGroup` match id that `parse_path` treats
+/// as a single literal segment (no `.`, `#`, or leading `@`). Ordinary ASCII and Unicode labels
+/// pass through unchanged.
+pub(crate) fn group_segment_id(seg: &str) -> String {
+    if !seg.contains(['.', '#']) && !seg.starts_with('@') {
+        return seg.to_string();
+    }
+    let mut out = String::with_capacity(seg.len());
+    for (i, ch) in seg.chars().enumerate() {
+        if matches!(ch, '.' | '#') || (i == 0 && ch == '@') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() || out.starts_with(['#', '@']) { format!("g_{out}") } else { out }
+}
+
+/// Full property path (`group/sub/id`, or bare `id` when ungrouped) for a plug-in parameter.
+pub fn param_path(p: &PluginParam) -> String {
+    let segs = group_segments(&p.group);
+    if segs.is_empty() {
+        return p.id.clone();
+    }
+    let mut out = String::new();
+    for seg in segs {
+        out.push_str(&group_segment_id(seg));
+        out.push('/');
+    }
+    out.push_str(&p.id);
+    out
+}
+
+/// Declared display label for a registered plug-in's nested group match path (`a/b`).
+pub(crate) fn group_display_name(effect_id: &str, match_path: &str) -> Option<String> {
+    let p = plugin(effect_id)?;
+    for param in &p.manifest().params {
+        let mut cur = String::new();
+        for seg in group_segments(&param.group) {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(&group_segment_id(seg));
+            if cur == match_path {
+                return Some(seg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn param_value<'a>(params: &'a Params, p: &PluginParam) -> Option<&'a Value> {
+    let path = param_path(p);
+    params.get(&path).or_else(|| (path != p.id).then(|| params.get(&p.id)).flatten())
 }
 
 fn param_spec(p: &PluginParam) -> ParamSpec {
@@ -1087,9 +1438,15 @@ fn param_spec(p: &PluginParam) -> ParamSpec {
         PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
         PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
-        PluginParamKind::CustomUi { default, height, expanded } => (
+        PluginParamKind::CustomUi { default, height, expanded, popout, popout_size, external_editor } => (
             Value::Str(default.clone()),
-            ParamUi::CustomUi { height: if height.is_finite() { height.clamp(24.0, 1024.0) } else { 160.0 }, expanded: *expanded },
+            ParamUi::CustomUi {
+                height: if height.is_finite() { height.clamp(24.0, 1024.0) } else { 160.0 },
+                expanded: *expanded,
+                popout: *popout,
+                popout_size: popout_size.filter(|s| s[0].is_finite() && s[1].is_finite()).map(|s| [s[0].clamp(320.0, 3840.0), s[1].clamp(220.0, 2160.0)]),
+                external_editor: *external_editor,
+            },
         ),
         PluginParamKind::Curve { default, rgb } => {
             let def = if default.is_empty() {
@@ -1100,7 +1457,7 @@ fn param_spec(p: &PluginParam) -> ParamSpec {
             (Value::Str(def), ParamUi::Curve { rgb: *rgb })
         }
     };
-    ParamSpec { id: leak(&p.id), name: leak(&p.name), default, ui }
+    ParamSpec { id: leak(&param_path(p)), name: leak(&p.name), default, ui }
 }
 
 /// Register a plug-in effect: it appears in Effects & Presets under its category and is
@@ -1118,6 +1475,8 @@ pub fn register_plugin(plugin: Arc<dyn EffectPlugin>) -> Result<&'static EffectS
         .position(|s| s.get().is_none())
         .ok_or_else(|| format!("too many plug-in effects: a session registers at most {MAX_PLUGINS}; remove some plug-ins and restart EffectCraft"))?;
     SLOTS[slot].set(plugin).map_err(|_| "plug-in slot taken".to_string())?;
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| effectcraft_project::set_plugin_temporal_radius(temporal_radius));
     let spec: &'static EffectSpec = Box::leak(Box::new(EffectSpec {
         id: leak(&m.id),
         name: leak(&m.name),
@@ -1208,7 +1567,7 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
     let to_px = |q: [f64; 2]| (q[0] * scale + offset[0], q[1] * scale + offset[1]);
     let mut out = Vec::with_capacity(m.flat_len());
     for p in &m.params {
-        let v = params.get(&p.id);
+        let v = param_value(params, p);
         match &p.kind {
             PluginParamKind::Point { default } => {
                 let q = v.map(Value::as_vec2).unwrap_or([default[0] * layer_size[0], default[1] * layer_size[1]]);
@@ -1249,7 +1608,7 @@ pub fn flatten_texts(m: &PluginManifest, params: &Params) -> Vec<String> {
             PluginParamKind::Text { default }
             | PluginParamKind::Hidden { default }
             | PluginParamKind::Curve { default, .. }
-            | PluginParamKind::CustomUi { default, .. } => Some(match params.get(&p.id) {
+            | PluginParamKind::CustomUi { default, .. } => Some(match param_value(params, p) {
                 Some(Value::Str(s)) => s.clone(),
                 _ => default.clone(),
             }),
@@ -1262,6 +1621,9 @@ pub fn flatten_texts(m: &PluginManifest, params: &Params) -> Vec<String> {
 struct RenderHost<'a, 'b> {
     ctx: &'a EffectCtx<'b>,
     manifest: &'a PluginManifest,
+    params: &'a PluginParams<'a>,
+    before_pixels: &'a [[f32; 4]],
+    input_hash: OnceLock<u128>,
     width: u32,
     height: u32,
     offset: [f64; 2],
@@ -1276,20 +1638,30 @@ impl RenderHost<'_, '_> {
 }
 
 impl PluginHost for RenderHost<'_, '_> {
+    fn is_cancelled(&self) -> bool {
+        self.ctx.env.host.is_some_and(crate::EffectHost::is_cancelled)
+    }
+
     fn input_at(&self, layer_time: f64) -> Option<PluginImage> {
-        let host = self.ctx.env.host?;
+        let Some(host) = self.ctx.env.host else {
+            log::warn!("plug-in `{}`: input_at({layer_time:.4}) unavailable: no render host", self.manifest.id);
+            return None;
+        };
         host.self_at(layer_time, self.ctx.env.effect_index).map(PluginImage::from_buf)
     }
 
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
         let ctx = self.ctx;
-        let lid = ctx.params.get(param_id)?.as_layer()?;
+        let key = self.manifest.params.iter().find(|p| p.id == param_id).map(param_path);
+        let path = key.as_deref().unwrap_or(param_id);
+        let lookup = if ctx.params.get(path).is_some() || path == param_id { path } else { param_id };
+        let lid = ctx.params.get(lookup)?.as_layer()?;
         let other = if (layer_time - ctx.time).abs() < 1e-9 {
-            ctx.layer_param(param_id, true)?
+            ctx.layer_param(lookup, true)?
         } else {
             let host = ctx.env.host?;
             // Source / Masks show no effects; the default (Effects & Masks) does.
-            let with_effects = !matches!(ctx.params.get(&crate::layer_source_id(param_id)).map(Value::as_enum), Some(0 | 1));
+            let with_effects = !matches!(ctx.params.get(&crate::layer_source_id(lookup)).map(Value::as_enum), Some(0 | 1));
             host.layer_at(lid, ctx.env.comp_time + (layer_time - ctx.time), with_effects)?
         };
         let img = crate::util::fit_layer(ctx, &self.grid(), &other, false);
@@ -1302,7 +1674,12 @@ impl PluginHost for RenderHost<'_, '_> {
     }
 
     fn param_key_times(&self, id: &str) -> Vec<f64> {
-        self.ctx.env.host.map_or_else(Vec::new, |host| host.param_key_times(id))
+        let key = self.manifest.params.iter().find(|p| p.id == id).map(param_path);
+        let path = key.as_deref().unwrap_or(id);
+        self.ctx.env.host.map_or_else(Vec::new, |host| {
+            let times = host.param_key_times(path);
+            if times.is_empty() && path != id { host.param_key_times(id) } else { times }
+        })
     }
 
     fn frame_rate(&self) -> f64 {
@@ -1336,15 +1713,50 @@ impl PluginHost for RenderHost<'_, '_> {
             })
             .collect()
     }
+
+    fn cache_get(&self, pool: &str, key: &[u8]) -> Option<Arc<[u8]>> {
+        crate::plugin_cache::get(self.manifest, pool, ctx_instance_key(self.ctx), key)
+    }
+
+    fn cache_put(&self, pool: &str, key: &[u8], data: Vec<u8>, cost_us: u64) -> bool {
+        crate::plugin_cache::put(self.manifest, pool, ctx_instance_key(self.ctx), key, data, cost_us)
+    }
+
+    fn cache_clear(&self, pool: &str) {
+        crate::plugin_cache::clear_pool(self.manifest, pool, ctx_instance_key(self.ctx));
+    }
+
+    fn cache_derive_key(&self, pool: &str, extra: &[u8]) -> Option<[u8; 16]> {
+        let spec = self.manifest.cache.pool(pool)?;
+        let input_hash = spec.depends_on_input.then(|| *self.input_hash.get_or_init(|| crate::plugin_cache::hash_pixels_128(self.before_pixels)));
+        Some(crate::plugin_cache::derive_pool_key(self.manifest, spec, self.width, self.height, self.scale, input_hash, self.ctx.time, self.params, extra))
+    }
 }
 
 fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     let Some(plugin) = SLOTS[slot].get() else { return buf };
+    if ctx.env.host.is_some_and(crate::EffectHost::is_cancelled) {
+        return buf;
+    }
     let m = plugin.manifest();
     let texts = flatten_texts(m, ctx.params);
     let flat = flatten(m, ctx, &buf);
-    let key = ctx_instance_key(ctx);
-    let pad = plugin.padding(&PluginParams { manifest: m, flat: &flat, texts: &texts }, ctx.time, buf.scale, ctx.layer_size, key).min(MAX_PADDING);
+    let pad_params = PluginParams { manifest: m, flat: &flat, texts: &texts };
+    let pad_host = RenderHost {
+        ctx,
+        manifest: m,
+        params: &pad_params,
+        before_pixels: &[],
+        input_hash: OnceLock::new(),
+        width: buf.img.width,
+        height: buf.img.height,
+        offset: buf.offset,
+        scale: buf.scale,
+    };
+    let pad = plugin.padding_v2(&pad_params, ctx.time, buf.scale, ctx.layer_size, &pad_host).min(MAX_PADDING);
+    if ctx.env.host.is_some_and(crate::EffectHost::is_cancelled) {
+        return buf;
+    }
     let before = buf.clone();
     // Padding moves the layer origin, which points are measured from.
     let flat = if pad > 0 {
@@ -1355,9 +1767,13 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     };
     let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
     let (width, height, offset, scale) = (buf.img.width, buf.img.height, buf.offset, buf.scale);
-    let host = RenderHost { ctx, manifest: m, width, height, offset, scale };
+    let host = RenderHost { ctx, manifest: m, params: &params, before_pixels: &before.img.data, input_hash: OnceLock::new(), width, height, offset, scale };
     let mut frame = PluginFrame { width, height, pixels: &mut buf.img.data, scale, origin: offset, layer_size: ctx.layer_size };
     if let Err(e) = plugin.render_v2(&mut frame, &params, ctx.time, &host) {
+        if host.is_cancelled() {
+            log::debug!("plug-in `{}` cancelled: {e}", m.id);
+            return before;
+        }
         log::warn!("plug-in `{}`: {e}", m.id);
         set_plugin_error(&m.id, Some(e));
         return before;
@@ -1382,6 +1798,9 @@ mod curve_tests {
             version: String::new(),
             author: String::new(),
             description: String::new(),
+            overlay: false,
+            margin: 0,
+            cache: Default::default(),
             params: vec![
                 PluginParam {
                     id: "tone".into(),
@@ -1403,7 +1822,7 @@ mod curve_tests {
         assert!(m.validate().is_ok());
         assert_eq!(m.flat_len(), CURVE_LUT_SAMPLES * 5);
         let params = Params::default();
-        let flat = flatten_params(&m, &params, [0.0, 0.0], 1.0);
+        let flat = flatten_params(&m, &params, [0.0, 0.0], 1.0, [100.0, 100.0]);
         assert_eq!(flat.len(), CURVE_LUT_SAMPLES * 5);
         // Tone curve lifts midtones well above 0.5.
         assert!(flat[128] > 0.75 && flat[128] < 0.85, "midtone={}", flat[128]);
@@ -1416,5 +1835,162 @@ mod curve_tests {
         let texts = flatten_texts(&m, &params);
         assert_eq!(texts.len(), 2);
         assert!(texts[0].contains("0.5,0.8"));
+    }
+
+    #[test]
+    fn custom_ui_serde_and_open_popout() {
+        let p_default: PluginParam = serde_json::from_str(r#"{"id":"ui","name":"UI","type":"customui"}"#).unwrap();
+        assert!(matches!(p_default.kind, PluginParamKind::CustomUi { popout: true, popout_size: None, external_editor: false, .. }));
+
+        let p_alias: PluginParam = serde_json::from_str(r#"{"id":"ui2","name":"UI2","type":"custom_ui","popout":false,"popoutSize":[1100,720]}"#).unwrap();
+        assert!(matches!(
+            p_alias.kind,
+            PluginParamKind::CustomUi { popout: false, popout_size: Some([w, h]), external_editor: false, .. } if (w - 1100.0).abs() < 0.01 && (h - 720.0).abs() < 0.01
+        ));
+
+        let p_ext: PluginParam = serde_json::from_str(r#"{"id":"ui3","name":"UI3","type":"custom_ui","externalEditor":true}"#).unwrap();
+        assert!(matches!(p_ext.kind, PluginParamKind::CustomUi { external_editor: true, .. }));
+        let spec = param_spec(&p_ext);
+        assert!(matches!(spec.ui, ParamUi::CustomUi { external_editor: true, .. }));
+        let ui_json = serde_json::to_string(&spec.ui).unwrap();
+        assert!(ui_json.contains("\"external_editor\":true"));
+        let legacy_ui: ParamUi = serde_json::from_str(r#"{"kind":"CustomUi"}"#).unwrap();
+        assert!(matches!(legacy_ui, ParamUi::CustomUi { external_editor: false, .. }));
+        let legacy_ui_json = serde_json::to_string(&legacy_ui).unwrap();
+        assert!(!legacy_ui_json.contains("external_editor"));
+
+        let r_open: UiEventResponse = serde_json::from_str(r#"{"openPopout":true}"#).unwrap();
+        assert_eq!(r_open.open_popout, Some(true));
+        assert_eq!(r_open.open_external_editor, None);
+        let r_close: UiEventResponse = serde_json::from_str(r#"{"openPopout":false}"#).unwrap();
+        assert_eq!(r_close.open_popout, Some(false));
+        let r_ext_open: UiEventResponse = serde_json::from_str(r#"{"openExternalEditor":true}"#).unwrap();
+        assert_eq!(r_ext_open.open_external_editor, Some(true));
+        let r_ext_close: UiEventResponse = serde_json::from_str(r#"{"openExternalEditor":false}"#).unwrap();
+        assert_eq!(r_ext_close.open_external_editor, Some(false));
+        let r_none: UiEventResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(r_none.open_popout, None);
+        assert_eq!(r_none.open_external_editor, None);
+    }
+
+    #[test]
+    fn grouped_plugin_params_nest_and_resolve_through_host() {
+        struct MockHost {
+            layer_calls: std::sync::Mutex<Vec<(u64, u32)>>,
+            key_calls: std::sync::Mutex<Vec<String>>,
+        }
+        impl crate::EffectHost for MockHost {
+            fn layer(&self, id: u64, masks_and_effects: bool) -> Option<crate::LayerPixels> {
+                self.layer_calls.lock().unwrap().push((id, if masks_and_effects { 2 } else { 0 }));
+                Some(crate::LayerPixels { buf: crate::Buf { img: crate::Image::new(4, 4), offset: [0.0, 0.0], scale: 1.0 }, size: [4.0, 4.0] })
+            }
+            fn layer_masks(&self, id: u64) -> Option<crate::LayerPixels> {
+                self.layer_calls.lock().unwrap().push((id, 1));
+                Some(crate::LayerPixels { buf: crate::Buf { img: crate::Image::new(4, 4), offset: [0.0, 0.0], scale: 1.0 }, size: [4.0, 4.0] })
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn param_key_times(&self, id: &str) -> Vec<f64> {
+                self.key_calls.lock().unwrap().push(id.to_string());
+                if id == "边缘精修/feather" { vec![0.5, 1.5] } else { vec![] }
+            }
+        }
+        struct P(PluginManifest);
+        impl EffectPlugin for P {
+            fn manifest(&self) -> &PluginManifest {
+                &self.0
+            }
+            fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let params: Vec<PluginParam> = serde_json::from_value(serde_json::json!([
+            {"id": "master", "name": "Master", "type": "slider", "default": 1.0, "min": 0.0, "max": 10.0},
+            {"id": "feather", "name": "Feather", "group": "边缘精修", "type": "slider", "default": 2.5, "min": 0.0, "max": 20.0},
+            {"id": "detail", "name": "Detail", "group": " 高级 / 细节 ", "type": "slider", "default": 3.0, "min": 0.0, "max": 10.0},
+            {"id": "matte", "name": "Matte", "group": "Matte 1.5", "type": "layer"},
+            {"id": "note", "name": "Note", "group": "red", "type": "text", "default": "hi"},
+            {"id": "mode", "name": "Mode", "group": "高级 / 细节", "type": "popup", "options": ["A", "B"], "default": 1}
+        ]))
+        .unwrap();
+        let m = PluginManifest {
+            api: 2,
+            id: "org.test.effects.grouped-params".into(),
+            name: "Grouped".into(),
+            category: "Test Plug-ins".into(),
+            version: "1".into(),
+            author: String::new(),
+            description: String::new(),
+            overlay: false,
+            margin: 0,
+            cache: Default::default(),
+            params,
+        };
+        let spec = register_plugin(Arc::new(P(m.clone()))).unwrap();
+        assert_eq!(spec.params[0].id, "master");
+        assert_eq!(spec.params[1].id, "边缘精修/feather");
+        assert_eq!(spec.params[2].id, "高级/细节/detail");
+        assert_eq!(spec.params[3].id, "Matte 1_5/matte");
+        assert_eq!(spec.params[4].id, "red/note");
+        assert_eq!(spec.params[5].id, "高级/细节/mode");
+
+        let mut next = 1;
+        let mut g = crate::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), spec.name, [100.0, 100.0]);
+        assert_eq!(g.sub("边缘精修").unwrap().name, "边缘精修");
+        assert_eq!(g.sub("高级").unwrap().sub("细节").unwrap().name, "细节");
+        assert_eq!(g.sub("Matte 1_5").unwrap().name, "Matte 1.5");
+        assert_eq!(g.sub("red").unwrap().name, "red");
+        assert!(g.sub("Matte 1_5").unwrap().get("matteSource").is_some());
+
+        g.prop_mut("边缘精修/feather").unwrap().value = Value::Scalar(9.0);
+        g.prop_mut("Matte 1_5/matte").unwrap().value = Value::Layer(Some(42));
+        g.prop_mut("Matte 1_5/matteSource").unwrap().value = Value::Enum(1);
+        g.prop_mut("red/note").unwrap().value = Value::Str("ok".into());
+        // Simulate a returning dropped popup inside a nested group.
+        let mode = g.prop_mut("高级/细节/mode").unwrap();
+        mode.ui = ParamUi::Hidden;
+        mode.value = Value::Enum(0);
+
+        let evaluated = crate::flatten_params(&g, &mut |pr| pr.value.clone());
+        assert!(evaluated.get("高级/细节/mode").is_none(), "grouped dropped popup must be omitted");
+        let flat = flatten_params(&m, &evaluated, [0.0, 0.0], 1.0, [100.0, 100.0]);
+        assert_eq!(flat[1], 9.0);
+        assert_eq!(flat[3], 42.0);
+        assert_eq!(flat[4], 1.0, "omitted grouped popup falls back to manifest default");
+        assert_eq!(flatten_texts(&m, &evaluated), vec!["ok".to_string()]);
+
+        // Direct flat Params maps remain readable for un-migrated callers/tests.
+        let mut legacy = Params::default();
+        legacy.values.insert("feather".into(), Value::Scalar(6.0));
+        legacy.values.insert("note".into(), Value::Str("legacy".into()));
+        assert_eq!(flatten_params(&m, &legacy, [0.0, 0.0], 1.0, [100.0, 100.0])[1], 6.0);
+        assert_eq!(flatten_texts(&m, &legacy), vec!["legacy".to_string()]);
+
+        let host = MockHost { layer_calls: Default::default(), key_calls: Default::default() };
+        let ctx = EffectCtx {
+            time: 0.0,
+            layer_size: [100.0, 100.0],
+            seed: 0,
+            adjustment: false,
+            params: &evaluated,
+            env: crate::EffectEnv { host: Some(&host), ..Default::default() },
+        };
+        let pp = PluginParams { manifest: &m, flat: &flat, texts: &["ok".into()] };
+        let rh = RenderHost {
+            ctx: &ctx,
+            manifest: &m,
+            params: &pp,
+            before_pixels: &[],
+            input_hash: OnceLock::new(),
+            width: 4,
+            height: 4,
+            offset: [0.0, 0.0],
+            scale: 1.0,
+        };
+        assert!(rh.layer_input("matte", 0.0).is_some());
+        assert_eq!(*host.layer_calls.lock().unwrap(), vec![(42, 1)]);
+        assert_eq!(rh.param_key_times("feather"), vec![0.5, 1.5]);
+        assert_eq!(*host.key_calls.lock().unwrap(), vec!["边缘精修/feather".to_string()]);
     }
 }

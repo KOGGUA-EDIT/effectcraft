@@ -58,6 +58,7 @@ pub mod paint;
 mod perspective;
 mod perspective2;
 pub mod plugin;
+pub mod plugin_cache;
 pub mod psim;
 pub mod puppet;
 pub mod roto;
@@ -239,12 +240,14 @@ impl Params {
 /// are also keyed by their match path (`group/sub/param`, the first group with each match id),
 /// which is how effects with twirl-down groups declare and read them.
 pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Params {
+    fn has_hidden_enum(g: &PropGroup) -> bool {
+        g.children.iter().any(|c| match c {
+            effectcraft_project::Node::Prop(p) => matches!(p.ui, ParamUi::Hidden) && matches!(p.value, Value::Enum(_)),
+            effectcraft_project::Node::Group(sg) => has_hidden_enum(sg),
+        })
+    }
     let helper = match &g.kind {
-        GroupKind::Effect { effect }
-            if !effect.starts_with("ec.") && g.props().any(|p| matches!(p.ui, ParamUi::Hidden) && matches!(p.value, Value::Enum(_))) =>
-        {
-            plugin::find_spec(effect)
-        }
+        GroupKind::Effect { effect } if !effect.starts_with("ec.") && has_hidden_enum(g) => plugin::find_spec(effect),
         _ => None,
     };
     fn walk(g: &PropGroup, pre: &str, mpre: &str, eval: &mut dyn FnMut(&Property) -> Value, out: &mut HashMap<String, Value>, helper: Option<&EffectSpec>) {
@@ -255,7 +258,11 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
                     // A returning popup without its original labels stays hidden. Omit the
                     // old index so the helper uses its declared default instead.
                     if matches!(p.ui, ParamUi::Hidden)
-                        && helper.is_some_and(|s| s.params.iter().any(|ps| ps.id == p.match_id && matches!(ps.ui, ParamUi::Popup { .. })))
+                        && helper.is_some_and(|s| {
+                            let full = if mpre.is_empty() { None } else { Some(format!("{mpre}{}", p.match_id)) };
+                            let key = full.as_deref().unwrap_or(&p.match_id);
+                            s.params.iter().any(|ps| ps.id == key && matches!(ps.ui, ParamUi::Popup { .. }))
+                        })
                     {
                         continue;
                     }
@@ -265,6 +272,8 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
                     }
                     out.insert(format!("{pre}{}", p.match_id), v);
                 }
+                // Compositing Options say where the effect shows, not how it renders.
+                effectcraft_project::Node::Group(sg) if sg.match_id == effectcraft_project::effect_masks::GROUP => {}
                 effectcraft_project::Node::Group(sg) => {
                     gi += 1;
                     let sp = format!("{pre}#{gi}/");
@@ -272,7 +281,7 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
                     out.insert(format!("{sp}@name"), Value::Str(sg.name.clone()));
                     out.insert(format!("{sp}@enabled"), Value::Bool(sg.enabled));
                     out.insert(format!("{sp}@uid"), Value::Scalar(sg.uid as f64));
-                    walk(sg, &sp, &format!("{mpre}{}/", sg.match_id), eval, out, None);
+                    walk(sg, &sp, &format!("{mpre}{}/", sg.match_id), eval, out, helper);
                 }
             }
         }
@@ -600,6 +609,11 @@ pub struct LayerPixels {
 
 /// Services the renderer offers effects that look beyond their own pixels.
 pub trait EffectHost: Sync {
+    /// Whether the enclosing render has been called off (e.g. superseded scrub frame or shutdown).
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
     /// A saved Object Matte cannot be used at this time, so the effect renders a live matte.
     fn note_object_matte_mismatch(&self) {}
 
@@ -1055,6 +1069,12 @@ pub fn layer_source_id(id: &str) -> String {
     format!("{id}Source")
 }
 
+/// Whether masks can limit effect `id` (Compositing Options): it draws, unlike audio effects and
+/// expression controls.
+pub fn takes_masks(id: &str) -> bool {
+    !audio_fx::is_audio_effect(id) && !id.starts_with("ec.control.")
+}
+
 /// Build the property group for a new instance of an effect.
 pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_size: [f64; 2]) -> PropGroup {
     let mut g = ids.group(spec.id, instance_name);
@@ -1073,7 +1093,7 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
         }
         // (the channels an effect reads: not animatable, as in After Effects)
         pr.static_only = channel3d::selects_channels(spec.id, ps.id);
-        match path.and_then(|path| nested_group(&mut g, ids, path)) {
+        match path.and_then(|path| nested_group(&mut g, ids, path, spec.id)) {
             Some(sub) => sub.children.push(pr.into()),
             None => g.children.push(pr.into()),
         }
@@ -1085,13 +1105,152 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
         if matches!(ps.ui, ParamUi::Layer) && !spec.params.iter().any(|q| q.id == sid) {
             let mut src = Property::new(ids.alloc(), &layer_source_id(leaf), &format!("{} Source", ps.name), Value::Enum(2)).with_ui(ParamUi::Hidden);
             src.hold_only = true;
-            match path.and_then(|path| nested_group(&mut g, ids, path)) {
+            match path.and_then(|path| nested_group(&mut g, ids, path, spec.id)) {
                 Some(sub) => sub.children.push(src.into()),
                 None => g.children.push(src.into()),
             }
         }
     }
+    // After Effects' Compositing Options ▸ Effect Opacity: every effect blends its result with its
+    // input by this percent (the renderer turns it into a fraction with `effect_opacity`; a
+    // project saved before it existed has none and renders the effect fully).
+    if !spec.params.iter().any(|ps| ps.id == EFFECT_OPACITY) {
+        let ui = ParamUi::Slider { min: 0.0, max: 100.0, slider_min: 0.0, slider_max: 100.0, decimals: 0 };
+        g.children.push(Property::new(ids.alloc(), EFFECT_OPACITY, "Effect Opacity", Value::Scalar(100.0)).with_ui(ui).into());
+    }
     g
+}
+
+/// The parameter id of an effect's Effect Opacity (percent, 100 = the effect's full result).
+pub const EFFECT_OPACITY: &str = "effectOpacity";
+
+/// Effect Opacity `percent` as a 0..1 fraction (1 for a value that is not a number).
+pub fn effect_opacity(percent: f64) -> f64 {
+    if percent.is_finite() { (percent / 100.0).clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// Blends an effect's result `out` with its `input` by Effect Opacity `k` (0..1, premultiplied:
+/// `input + (out - input) * k`). The result covers both buffers, so the input stays visible where
+/// the effect moved or cropped its pixels. Buffers of different scales return `out` unchanged.
+pub fn blend_with_input(input: &Buf, out: Buf, k: f64) -> Buf {
+    use rayon::prelude::*;
+    if k >= 1.0 || (input.scale - out.scale).abs() > 1e-9 {
+        return out;
+    }
+    let k = k.max(0.0) as f32;
+    // A pixel x of a buffer is the scaled layer coordinate x - offset.
+    let (ai, bi) = ([input.offset[0].round() as i64, input.offset[1].round() as i64], [out.offset[0].round() as i64, out.offset[1].round() as i64]);
+    let (aw, ah) = (i64::from(input.img.width), i64::from(input.img.height));
+    let (bw, bh) = (i64::from(out.img.width), i64::from(out.img.height));
+    let (x0, y0) = ((-ai[0]).min(-bi[0]), (-ai[1]).min(-bi[1]));
+    let (x1, y1) = ((aw - ai[0]).max(bw - bi[0]), (ah - ai[1]).max(bh - bi[1]));
+    let (w, h) = (u32::try_from(x1 - x0).unwrap_or(0), u32::try_from(y1 - y0).unwrap_or(0));
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_BLEND_PIXELS {
+        return out;
+    }
+    let mut img = Image::new(w, h);
+    img.rows_mut().for_each(|(y, row)| {
+        let u = y as i64 + y0;
+        for (x, px) in row.iter_mut().enumerate() {
+            let t = x as i64 + x0;
+            let a = input.img.get(t + ai[0], u + ai[1]);
+            let b = out.img.get(t + bi[0], u + bi[1]);
+            *px = [0, 1, 2, 3].map(|c| a[c] + (b[c] - a[c]) * k);
+        }
+    });
+    Buf { img, offset: [-x0 as f64, -y0 as f64], scale: out.scale }
+}
+
+/// The largest buffer `blend_with_input` makes (a quarter gigapixel); beyond, the effect's result
+/// is kept as it is.
+const MAX_BLEND_PIXELS: u64 = 1 << 28;
+
+/// Conservative layer-pixel reach around each output pixel for effects that are
+/// coordinate-invariant under buffer cropping (`offset` shift + smaller `(width, height)`).
+///
+/// Used by the renderer to cull off-ROI layers and crop layer buffers to the visible
+/// Region of Interest (plus margin) before evaluating heavy effect stacks. Returns `None`
+/// for effects that may sample arbitrarily far, depend on whole-layer dimensions/statistics,
+/// repeat layer edges (`repeatEdge`), or are plug-ins.
+pub fn roi_margin(id: &str, params: &Params) -> Option<f64> {
+    if id.starts_with("ec.control.") {
+        return Some(0.0);
+    }
+    if let Some(m) = channel3d::pixel_margin(id, params) {
+        return Some(m);
+    }
+    match id {
+        // Pure per-pixel colour, channel and keying effects (zero neighbour reach, no coord dependency).
+        "ec.color.brightnesscontrast"
+        | "ec.color.levels"
+        | "ec.color.curves"
+        | "ec.color.huesaturation"
+        | "ec.color.tint"
+        | "ec.color.exposure"
+        | "ec.color.vibrance"
+        | "ec.color.tritone"
+        | "ec.color.blackwhite"
+        | "ec.color.photofilter"
+        | "ec.color.channelmixer"
+        | "ec.color.colorbalance"
+        | "ec.color.colorbalancehls"
+        | "ec.color.selectivecolor"
+        | "ec.color.posterize"
+        | "ec.color.threshold"
+        | "ec.color.gammapedestalgain"
+        | "ec.color.changecolor"
+        | "ec.color.change2color"
+        | "ec.color.leavecolor"
+        | "ec.channel.invert"
+        | "ec.channel.shiftchannels"
+        | "ec.channel.removecolormatte"
+        | "ec.channel.solidcomposite"
+        | "ec.keying.colorkey"
+        | "ec.keying.lumakey"
+        | "ec.keying.linearcolorkey"
+        | "ec.keying.extract" => Some(0.0),
+
+        // Local-support blurs, glow, shadow, sharpen and stylize effects.
+        "ec.blur.gaussian" if !params.b("repeatEdge") => {
+            let b = params.f("blurriness").max(0.0);
+            Some(if b <= 0.0 { 0.0 } else { (b * 2.0).ceil() + 6.0 })
+        }
+        "ec.blur.fastbox" if !params.b("repeatEdge") => {
+            let r = params.f("radius").max(0.0);
+            let it = params.f("iterations").round().clamp(1.0, 50.0);
+            Some(if r <= 0.0 { 0.0 } else { ((r.floor() + 1.0) * it).ceil() + 4.0 })
+        }
+        "ec.blur.directional" => {
+            let len = params.f("length").abs();
+            Some(if len < 0.5 { 0.0 } else { len.ceil() + 4.0 })
+        }
+        "ec.blur.sharpen" => Some(4.0),
+        "ec.blur.unsharpmask" => {
+            let r = params.f("radius").max(0.0);
+            Some(if r <= 0.0 { 0.0 } else { (r * 4.0).ceil() + 6.0 })
+        }
+        "ec.blur.cameralens" if !params.b("repeatEdge") && params.get("blurMap/layer").and_then(Value::as_layer).is_none() => {
+            let r = params.f("blurRadius").clamp(0.0, CAMERA_LENS_MAX_RADIUS);
+            let aspect = params.f("irisProperties/irisAspectRatio").max(1.0);
+            Some(if r <= 0.0 { 0.0 } else { (r * aspect).ceil() + 4.0 })
+        }
+        "ec.stylize.glow" => {
+            let r = params.f("radius").max(0.0);
+            Some((r * 1.6).max(4.0).ceil() + 6.0)
+        }
+        "ec.perspective.dropshadow" => {
+            let dist = params.f("distance").abs();
+            let soft = params.f("softness").max(0.0);
+            Some((dist + soft * 2.0).ceil() + 6.0)
+        }
+        "ec.stylize.findedges" => Some(4.0),
+        "ec.stylize.emboss" => Some(params.f("relief").abs().ceil() + 4.0),
+        "ec.noise.median" => {
+            let r = params.f("radius").max(0.0).min(MEDIAN_MAX_RADIUS as f64);
+            Some(if r <= 0.0 { 0.0 } else { r.ceil() + 4.0 })
+        }
+        _ => None,
+    }
 }
 
 /// Display names of twirl-down parameter groups (`group/param` spec ids) by match id, for
@@ -1313,20 +1472,31 @@ fn group_name(m: &str) -> &str {
         .unwrap_or(m)
 }
 
-/// The nested group at `path` (`borders/autoScale`) under `g`, created on first use.
-fn nested_group<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&'a mut PropGroup> {
-    let (first, rest) = match path.split_once('/') {
-        Some((a, b)) => (a, Some(b)),
-        None => (path, None),
-    };
-    if g.sub(first).is_none() {
-        g.children.push(ids.group(first, group_name(first)).into());
+/// The nested group at `path` (`borders/autoScale`) under `g`, created on first use. Built-in
+/// effects resolve display names through [`group_name`]; plug-in effects keep their declared
+/// `group` labels.
+fn nested_group<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str, effect_id: &str) -> Option<&'a mut PropGroup> {
+    fn step<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str, prefix: &str, effect_id: &str) -> Option<&'a mut PropGroup> {
+        let (first, rest) = match path.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (path, None),
+        };
+        let full = if prefix.is_empty() { first.to_string() } else { format!("{prefix}/{first}") };
+        if g.sub(first).is_none() {
+            let name = if effect_id.starts_with("ec.") {
+                group_name(first).to_string()
+            } else {
+                plugin::group_display_name(effect_id, &full).unwrap_or_else(|| first.to_string())
+            };
+            g.children.push(ids.group(first, &name).into());
+        }
+        let sub = g.sub_mut(first)?;
+        match rest {
+            Some(r) => step(sub, ids, r, &full, effect_id),
+            None => Some(sub),
+        }
     }
-    let sub = g.sub_mut(first)?;
-    match rest {
-        Some(r) => nested_group(sub, ids, r),
-        None => Some(sub),
-    }
+    step(g, ids, path, "", effect_id)
 }
 
 /// Effects the GPU compositor (`effectcraft-gpu`) implements with the CPU effect's semantics
@@ -1416,7 +1586,7 @@ pub const TIME_DEPENDENT: &[&str] = &[
 pub fn is_time_dependent(id: &str) -> bool {
     // Simulations replay from layer time 0, so every frame differs even when the defaults
     // happen to look static at the test's two sample times.
-    id.starts_with("ec.sim.") || TIME_DEPENDENT.contains(&id) || (!id.starts_with("ec.") && plugin::reads_other_times(id))
+    id.starts_with("ec.sim.") || TIME_DEPENDENT.contains(&id) || (!id.starts_with("ec.") && plugin::is_time_dependent(id))
 }
 
 /// Does effect `id` read its own parameters at earlier times (the stepped particle systems sample
@@ -1462,6 +1632,9 @@ mod tests {
             version: String::new(),
             author: String::new(),
             description: String::new(),
+            overlay: false,
+            margin: 0,
+            cache: Default::default(),
             params: Vec::new(),
         };
         let param = |index| PluginParam {

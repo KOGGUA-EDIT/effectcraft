@@ -29,7 +29,7 @@
 | 15 | Time Remap 按项目时间显示样式显示/编辑 + 标尺热区修复 | `ed30caf74` | 时间轴 | 中 | 已完成 |
 | 16 | 通用插件自定义画布 `custom_ui` 与 `helper-host` 协议/弹出窗 | `ed30caf74` | 插件 ABI / UI | 高 | 已完成 |
 | 17 | 独立 Effect Manager 面板（`Window > Effect Manager`） | `ed30caf74`, `def11f05f` | 面板 / 菜单 / i18n | 中 | 已完成 |
-| 18 | 外部 UI 语言包（`<settings>/Translations/<lang>.json`）与效果参数词典 | `ed30caf74` | i18n | 低–中 | 部分接线 |
+| 18 | 外部 UI 语言包（`<settings>/Translations/<lang>.json`）与效果参数词典 | `ed30caf74` | i18n / 设置 / 效果控件 | 低–中 | 已接线 |
 | 19 | 经典软暗色主题（`effectcraft.classic`）、面板渐变开关与分组聚焦外框 | `ed30caf74`, `6ae6d73aa`, `def11f05f`, `33e9c9162` | 主题 / Dock | 低–中 | 已完成 |
 | 20 | 始终播放根合成音频（`audio.playRootCompAudio`）与偏移播放时钟 | `ed30caf74`, `6569e4c0f` | 音频 / 播放 | 中 | 已完成 |
 | 21 | 时间轴每层 Auto Proxy 自动代理开关、确认框与黄色斜条进度 | `fc4055ed5` | 代理 / 渲染 / UI | 高 | 已完成 |
@@ -136,9 +136,9 @@
 ### 18. 外部 UI 语言包与效果参数词典（`ed30caf74`）
 - **区别**：
   - `crates/ui-egui/src/i18n/external.rs` 支持加载 `<settings>/Translations/<lang>.json` 覆盖 UI、菜单、效果名与分类译文（已接入 `app/frame.rs` 的 `sync_current` 以及 `i18n/effects.rs`）。
-  - `crates/ui-egui/src/i18n/effect_params.rs`（1250 行）提供中英文效果/插件参数词典，目前接入了 `timeline.rs` 的属性名显示与 `Reverse Shape` 提示以及 `external.rs` 模板生成。
-- **文件**：`crates/ui-egui/src/i18n.rs`、`crates/ui-egui/src/i18n/{external,effect_params,effects}.rs`、`crates/ui-egui/src/app/frame.rs`、`crates/ui-egui/src/panels/timeline.rs`。
-- **注意**：`external.rs` 中已有 `export_template_json` 辅助函数，但 `i18n.exportTemplate` 命令尚未注册进引擎/设置页；`effect_params.rs` 也尚未全面接到 Effect Controls 的 `rows.rs` / `viewer.rs`。
+  - `crates/ui-egui/src/i18n/effect_params.rs`（1250 行）提供中英文效果/插件参数词典与 `<settings>/Plug-ins/translations/<lang>.json`（含内容哈希热重载与 `_name` 覆写），已接入 `app/frame.rs`、`i18n/effects.rs`、`timeline.rs` 及 Effect Controls 面板 `rows.rs`（参数名、分组名、勾选框、下拉选项与图层来源选项），且字符集已并入 `catalog_characters`。
+  - `Settings ▸ General ▸ Language` 下已展示 3 类语言包路径说明，并提供 `Export Template…`（`i18n.exportTemplate`）、`Open Folder`（`i18n.openTranslationsFolder`）和 `Reload Packs`（`i18n.reloadPacks`）命令与按钮。
+- **文件**：`crates/ui-egui/src/i18n.rs`、`crates/ui-egui/src/i18n/{external,effect_params,effects,scriptui,ui}.rs`、`crates/ui-egui/src/app/frame.rs`、`crates/ui-egui/src/menus/{commands,invoke,frontend}.rs`、`crates/ui-egui/src/panels/{settings,timeline,effect_controls/rows}.rs`。
 
 ### 19. 经典软暗色主题、面板渐变与全分组聚焦外框（`ed30caf74`、`6ae6d73aa`、`def11f05f`、`33e9c9162`）
 - **区别**：
@@ -190,8 +190,8 @@
 以下内容曾出现在旧版 `docs/local-feature-specs.md`（`local/full-v0.26`）中，但经核对**不在当前 `local/effectcraft-m` 分支生效**：
 
 1. **图层组文件夹（`layer.group` / `layer.ungroup` / `layer.toggleGroupCollapse`）**：仅保留了独立源文件 `crates/engine/src/cmd/layer/groups.rs`，尚未在 `mod` 与命令表中注册，且 `Layer` 结构体上暂无 `group_folder` / `group_collapsed` / `group_id` 字段。
-2. **外部语言包导出命令 `i18n.exportTemplate`**：仅保留了内部函数 `export_template_json`（`crates/ui-egui/src/i18n/external.rs`），未接入命令注册表或设置界面按钮。
-3. **效果参数翻译词典全面接入**：`crates/ui-egui/src/i18n/effect_params.rs` 目前接入了 `timeline.rs` 与 `external.rs`，尚未接入 `effect_controls/{rows,viewer}.rs`。
+2. ~~**外部语言包导出命令 `i18n.exportTemplate`**~~：已接入 UI 命令与 `Settings ▸ General ▸ Language`（含 `Open Folder` / `Reload Packs`）。
+3. ~~**效果参数翻译词典全面接入**~~：已接入 `app/frame.rs`、`i18n/effects.rs` 与 `effect_controls/rows.rs`。
 4. **嵌套插件参数分组（`crates/effects/src/migrate.rs`）**：当前分支相对上游 0 行改动，未包含。
 5. **单蒙版参数 `PluginParamKind::Mask` / `ec_set_mask` / `ec_mask_index`**：当前分支无相关符号，未包含。
 6. **旧版独立 GPU ROI 裁剪补丁**：当前分支对 `crates/gpu/src/walk.rs` 与 `crates/render/src/pipeline.rs` 仅含 Auto Proxy 相关适配，不含旧版 GPU ROI 裁剪补丁。

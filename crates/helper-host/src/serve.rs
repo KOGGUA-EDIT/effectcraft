@@ -13,10 +13,10 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginParamKind, PluginParams};
+use effectcraft_effects::plugin::{EditorImageRef, EffectPlugin, OpenEditorRequest, PluginFrame, PluginHost, PluginImage, PluginParamKind, PluginParams};
 
 use crate::frames::Exchange;
-use crate::protocol::{ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, b64_encode, reply_line};
+use crate::protocol::{ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, b64_encode, hex_decode, hex_encode, reply_line};
 
 /// How deep nested renders may go.
 const MAX_DEPTH: u32 = 16;
@@ -105,7 +105,8 @@ impl Server<'_> {
         for e in list {
             let manifest = e.manifest().clone();
             let custom_ui = manifest.params.iter().any(|p| matches!(p.kind, PluginParamKind::CustomUi { .. }));
-            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), custom_ui, manifest: manifest.clone() });
+            let external_editor = manifest.params.iter().any(|p| matches!(p.kind, PluginParamKind::CustomUi { external_editor: true, .. }));
+            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), custom_ui, external_editor, manifest: manifest.clone() });
             self.effects.insert(manifest.id, e);
         }
         self.send(&Reply::Effects { effects, errors })
@@ -181,8 +182,54 @@ impl Server<'_> {
                     Err(message) => self.send(&Reply::Error { message }),
                 }
             }
+            Request::OpenEditor {
+                session_id,
+                ipc_addr,
+                auth_token,
+                exchange_path,
+                effect,
+                param_id,
+                time,
+                title,
+                state,
+                flat,
+                texts,
+                input,
+                layer_size,
+                comp_size,
+                fps,
+            } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let open_req = OpenEditorRequest {
+                    session_id: session_id.clone(),
+                    ipc_addr,
+                    auth_token,
+                    exchange_path,
+                    param_id,
+                    time,
+                    title,
+                    state,
+                    flat,
+                    texts,
+                    input: input.map(EditorImageRef::from),
+                    layer_size,
+                    comp_size,
+                    fps,
+                };
+                match e.open_editor(&open_req) {
+                    Ok(()) => self.send(&Reply::EditorOpened { session_id }),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
+            }
             Request::Ping => self.send(&Reply::Pong),
-            Request::Image { .. } | Request::Params { .. } => self.send(&Reply::Error { message: "no callback is waiting for an answer".into() }),
+            Request::Image { .. }
+            | Request::Params { .. }
+            | Request::CacheHit { .. }
+            | Request::CacheSlot { .. }
+            | Request::CacheStored { .. }
+            | Request::CacheKey { .. } => self.send(&Reply::Error { message: "no callback is waiting for an answer".into() }),
             Request::Shutdown => Ok(()),
         }
     }
@@ -221,7 +268,12 @@ impl Server<'_> {
         loop {
             let req = self.next_request()?.ok_or("EffectCraft closed the pipe")?;
             match req {
-                Request::Image { .. } | Request::Params { .. } => return Ok(req),
+                Request::Image { .. }
+                | Request::Params { .. }
+                | Request::CacheHit { .. }
+                | Request::CacheSlot { .. }
+                | Request::CacheStored { .. }
+                | Request::CacheKey { .. } => return Ok(req),
                 Request::Shutdown => return Err("EffectCraft asked the helper to shut down".into()),
                 other => self.handle(other)?,
             }
@@ -287,5 +339,44 @@ impl PluginHost for Callbacks<'_, '_> {
     }
     fn frame_range(&self) -> Option<(f64, f64)> {
         self.req.frame_range
+    }
+    fn cache_get(&self, pool: &str, key: &[u8]) -> Option<Arc<[u8]>> {
+        let mut s = self.server.try_borrow_mut().ok()?;
+        let Ok(Request::CacheHit { blob: Some(blob) }) = s.ask(&Reply::CacheGet { pool: pool.to_string(), key: hex_encode(key) }) else {
+            return None;
+        };
+        let bytes = s.exchange.as_mut()?.read_bytes(blob.offset, blob.len).ok()?;
+        Some(bytes.into())
+    }
+    fn cache_put(&self, pool: &str, key: &[u8], data: Vec<u8>, cost_us: u64) -> bool {
+        const INLINE_MAX: usize = 64 * 1024;
+        let Ok(mut s) = self.server.try_borrow_mut() else { return false };
+        let key_hex = hex_encode(key);
+        let reply = if data.len() <= INLINE_MAX {
+            Reply::CachePut { pool: pool.to_string(), key: key_hex, blob: None, data_b64: Some(b64_encode(&data)), cost_us }
+        } else {
+            let Ok(Request::CacheSlot { blob: Some(slot) }) = s.ask(&Reply::CacheAlloc { len: data.len() as u64 }) else {
+                return false;
+            };
+            let Some(exchange) = s.exchange.as_mut() else { return false };
+            if exchange.write_bytes(slot.offset, &data).is_err() {
+                return false;
+            }
+            Reply::CachePut { pool: pool.to_string(), key: key_hex, blob: Some(slot), data_b64: None, cost_us }
+        };
+        matches!(s.ask(&reply), Ok(Request::CacheStored { ok: true }))
+    }
+    fn cache_clear(&self, pool: &str) {
+        if let Ok(mut s) = self.server.try_borrow_mut() {
+            let _ = s.ask(&Reply::CacheClear { pool: pool.to_string() });
+        }
+    }
+    fn cache_derive_key(&self, pool: &str, extra: &[u8]) -> Option<[u8; 16]> {
+        let mut s = self.server.try_borrow_mut().ok()?;
+        let Ok(Request::CacheKey { key: Some(hex) }) = s.ask(&Reply::CacheDeriveKey { pool: pool.to_string(), extra: hex_encode(extra) }) else {
+            return None;
+        };
+        let bytes = hex_decode(&hex).ok()?;
+        bytes.try_into().ok()
     }
 }

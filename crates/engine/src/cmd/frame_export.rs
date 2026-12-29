@@ -54,11 +54,18 @@ fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64, skip_hdr_step: bool) -
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let object_matte_warning = std::sync::Once::new();
     let full = render_with(s, &s.project, cid, t, scale, skip_hdr_step, &object_matte_warning);
-    let any_solo = comp.layers.iter().any(|l| l.switches.solo && l.has_video());
+    let any_solo = comp.any_solo();
     let ids: Vec<LayerId> = comp
         .layers
         .iter()
-        .filter(|l| l.has_video() && l.is_active_at(t) && !l.switches.adjustment && !l.switches.guide && !l.environment && (!any_solo || l.switches.solo))
+        .filter(|l| {
+            comp.layer_has_video(l)
+                && l.is_active_at(t)
+                && !l.switches.adjustment
+                && !l.switches.guide
+                && !l.environment
+                && (!any_solo || comp.effective_solo(l))
+        })
         .map(|l| l.id)
         .collect();
     let mut out = vec![];

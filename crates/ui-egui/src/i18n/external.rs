@@ -203,6 +203,14 @@ pub(crate) fn sync_current(language: &'static str, config: Option<&dyn ConfigSto
     });
 }
 
+/// Clear cached external UI packs so the next sync re-reads and re-parses from disk.
+pub(crate) fn clear_cache() {
+    if let Ok(mut w) = cache().write() {
+        w.clear();
+    }
+    ACTIVE_PACK.with(|cell| *cell.borrow_mut() = None);
+}
+
 fn with_active<R>(f: impl FnOnce(&ExternalUiPack) -> Option<R>) -> Option<R> {
     ACTIVE_PACK.with(|cell| cell.borrow().as_ref().and_then(|p| f(p)))
 }

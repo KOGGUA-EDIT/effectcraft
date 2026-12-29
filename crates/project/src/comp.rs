@@ -311,7 +311,170 @@ impl Comp {
 
     /// The active camera at `t`: the topmost enabled camera layer active at that time.
     pub fn active_camera(&self, t: Tick) -> Option<&Layer> {
-        self.layers.iter().find(|l| matches!(l.source, LayerSource::Camera) && l.switches.video && l.is_active_at(t))
+        self.layers.iter().find(|l| matches!(l.source, LayerSource::Camera) && self.effective_video(l) && l.is_active_at(t))
+    }
+
+    fn has_group_ancestor(&self, id: LayerId, pred: impl Fn(&Layer) -> bool) -> bool {
+        let mut cur = self.layer(id).and_then(|l| l.group_id);
+        let mut depth = 0usize;
+        while let Some(gid) = cur {
+            let Some(g) = self.layer(gid) else { break };
+            if pred(g) {
+                return true;
+            }
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            cur = g.group_id;
+        }
+        false
+    }
+
+    /// Effective Video (eye) switch, honoring enclosing `group_folder` ancestors.
+    pub fn effective_video(&self, layer: &Layer) -> bool {
+        layer.switches.video && !self.has_group_ancestor(layer.id, |g| !g.switches.video)
+    }
+
+    /// Effective Audio switch, honoring enclosing `group_folder` ancestors.
+    pub fn effective_audio(&self, layer: &Layer) -> bool {
+        layer.switches.audio && !self.has_group_ancestor(layer.id, |g| !g.switches.audio)
+    }
+
+    /// Effective Solo switch, honoring enclosing `group_folder` ancestors.
+    pub fn effective_solo(&self, layer: &Layer) -> bool {
+        layer.switches.solo || self.has_group_ancestor(layer.id, |g| g.switches.solo)
+    }
+
+    /// Effective Lock switch, honoring enclosing `group_folder` ancestors.
+    pub fn effective_locked(&self, layer: &Layer) -> bool {
+        layer.switches.locked || self.has_group_ancestor(layer.id, |g| g.switches.locked)
+    }
+
+    /// Effective Shy switch, honoring enclosing `group_folder` ancestors.
+    pub fn effective_shy(&self, layer: &Layer) -> bool {
+        layer.switches.shy || self.has_group_ancestor(layer.id, |g| g.switches.shy)
+    }
+
+    /// Whether an AV layer renders video, honoring enclosing `group_folder` eye switches.
+    pub fn layer_has_video(&self, layer: &Layer) -> bool {
+        layer.source.is_av() && self.effective_video(layer)
+    }
+
+    /// All descendants of `folder_id` in comp layer stacking order (depth-capped at 16).
+    pub fn group_descendants(&self, folder_id: LayerId) -> Vec<LayerId> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if l.id == folder_id {
+                continue;
+            }
+            let mut cur = l.group_id;
+            let mut depth = 0usize;
+            while let Some(gid) = cur {
+                if gid == folder_id {
+                    out.push(l.id);
+                    break;
+                }
+                if depth >= 16 {
+                    break;
+                }
+                depth += 1;
+                cur = self.layer(gid).and_then(|g| g.group_id);
+            }
+        }
+        out
+    }
+
+    /// Nesting depth of `id` inside `group_folder` layers (0 = top level, capped at 16).
+    pub fn group_depth(&self, id: LayerId) -> usize {
+        let mut depth = 0usize;
+        let mut cur = self.layer(id).and_then(|l| l.group_id);
+        while let Some(gid) = cur {
+            depth += 1;
+            if depth >= 16 {
+                break;
+            }
+            cur = self.layer(gid).and_then(|g| g.group_id);
+        }
+        depth
+    }
+
+    /// Whether `id` is hidden because any enclosing `group_folder` ancestor is collapsed.
+    pub fn is_hidden_by_collapsed_group(&self, id: LayerId) -> bool {
+        let mut cur = self.layer(id).and_then(|l| l.group_id);
+        let mut depth = 0usize;
+        while let Some(gid) = cur {
+            let Some(g) = self.layer(gid) else { break };
+            if g.group_collapsed {
+                return true;
+            }
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            cur = g.group_id;
+        }
+        false
+    }
+
+    /// Effective 3D renderer for `layer`: first `group_renderer` override on `layer` (when it is
+    /// a group folder) or an enclosing group ancestor, otherwise `self.renderer`.
+    pub fn effective_renderer_for(&self, layer: &Layer) -> Renderer {
+        if layer.group_folder
+            && let Some(r) = layer.group_renderer
+        {
+            return r;
+        }
+        let mut cur = layer.group_id;
+        let mut depth = 0usize;
+        while let Some(gid) = cur {
+            let Some(g) = self.layer(gid) else { break };
+            if let Some(r) = g.group_renderer {
+                return r;
+            }
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            cur = g.group_id;
+        }
+        self.renderer
+    }
+
+    /// Whether `layer` (or an enclosing `group_folder`) forces layer-order 3D compositing.
+    pub fn is_layer_order_3d_for(&self, layer: &Layer) -> bool {
+        if layer.group_folder && layer.group_layer_order_3d {
+            return true;
+        }
+        let mut cur = layer.group_id;
+        let mut depth = 0usize;
+        while let Some(gid) = cur {
+            let Some(g) = self.layer(gid) else { break };
+            if g.group_layer_order_3d {
+                return true;
+            }
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            cur = g.group_id;
+        }
+        false
+    }
+
+    /// Count of leading layers pinned to the top of the stack.
+    pub fn pinned_top_count(&self) -> usize {
+        self.layers.iter().take_while(|l| l.is_pinned_top()).count()
+    }
+
+    /// The pinned composition-level Blender 3D renderer settings layer, if present.
+    pub fn blender_settings_layer(&self) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.source.is_blender_settings())
+    }
+
+    /// Whether this composition uses the Blender 3D renderer directly or via any group override.
+    pub fn uses_blender_3d(&self) -> bool {
+        self.renderer == Renderer::Blender3D || self.layers.iter().any(|l| l.group_folder && l.group_renderer == Some(Renderer::Blender3D))
     }
 
     /// `base`, or the next free numbered name when a layer already has it (`Shape Layer 2`,
@@ -477,7 +640,15 @@ impl Comp {
             if other.is_some_and(|b| l.same_pixels_with(b, with_markers, heard(l.id))) {
                 continue;
             }
-            if l.environment || l.environment_background {
+            if l.environment || l.environment_background || l.source.is_blender_settings() || l.group_folder {
+                return None;
+            }
+            if let Some(b) = other
+                && (l.group_renderer != b.group_renderer
+                    || l.group_layer_order_3d != b.group_layer_order_3d
+                    || l.group_id != b.group_id
+                    || l.group_folder != b.group_folder)
+            {
                 return None;
             }
             // (an expression on the layer can read its own in and out points and name, `inPoint`,
@@ -490,11 +661,12 @@ impl Comp {
             {
                 respanned.push(l.id);
             } else if let Some(b) = other
-                && let Some(spans) = l.keyframe_spans(b, with_markers, heard(l.id))
+                && let Some((spans, radius)) = l.keyframe_spans_with_radius(b, with_markers, heard(l.id))
             {
-                // (drawn the same outside the keys it changed)
+                // (drawn the same outside the keys it changed, widened by any bounded plug-in radius)
+                let pad = Tick(self.frame_duration().0.saturating_mul(i64::from(radius)));
                 respanned.push(l.id);
-                keyed.extend(spans);
+                keyed.extend(spans.into_iter().map(|(s, e)| (s - pad, e + pad)));
             }
             changed.push(l.id);
             cuts.extend([l.in_point, l.out_point]);
@@ -520,7 +692,7 @@ impl Comp {
         reached.sort_unstable();
         reached.dedup();
         for l in both().filter(|l| reached.contains(&l.id)) {
-            if l.environment || l.environment_background {
+            if l.environment || l.environment_background || l.source.is_blender_settings() || l.group_folder {
                 return None;
             }
             cuts.extend([l.in_point, l.out_point]);
@@ -554,7 +726,7 @@ impl Comp {
 
     /// Some layer is soloed: only the soloed layers draw.
     pub fn any_solo(&self) -> bool {
-        self.layers.iter().any(|l| l.switches.solo && l.source.is_av())
+        self.layers.iter().any(|l| l.switches.solo && (l.source.is_av() || l.group_folder))
     }
 
     /// The comp with those switches, the Resolution and the work area at their defaults (borrowed

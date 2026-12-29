@@ -399,7 +399,7 @@ impl Doc<'_> {
                 self.ex.warn(format!("{name}: cameras and lights are not exported (3D; exported as a hidden null to keep parenting)"));
                 hidden = true;
             }
-            LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } => {
+            LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } | LayerSource::BlenderSettings => {
                 self.ex.warn(format!("{name}: 3D model/Blender layers are not part of Lottie (layer exported as a hidden null)"));
                 hidden = true;
             }

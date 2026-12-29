@@ -20,7 +20,7 @@ pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let fd = comp.frame_duration();
         let comp_dur = comp.duration;
-        for l in comp.layers.iter_mut_where(|l| ids.contains(&l.id)) {
+        for l in comp.layers.iter_mut_where(|l| ids.contains(&l.id) && !l.is_pinned_top()) {
             let shift = |l: &mut Layer, d: Tick| {
                 l.start_time += d;
                 l.in_point += d;
@@ -120,7 +120,7 @@ pub(super) fn slip(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Allowed shift per layer: the source span [lo, hi] in comp time must keep covering in..out.
     let mut shifts: Vec<(LayerId, Tick)> = Vec::new();
-    for l in comp.layers.iter().filter(|l| ids.contains(&l.id)) {
+    for l in comp.layers.iter().filter(|l| ids.contains(&l.id) && !l.is_pinned_top()) {
         if l.props.get("timeRemap").is_some() {
             continue;
         }
@@ -159,11 +159,188 @@ pub(super) fn slip(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+struct GroupArrange {
+    ids: Vec<LayerId>,
+    how: String,
+    index: Option<usize>,
+    above: Option<LayerId>,
+    into_group: Option<LayerId>,
+    set_group: Option<Option<LayerId>>,
+    time: Tick,
+    expr: Option<std::sync::Arc<dyn effectcraft_render::ExprHost>>,
+    footage: std::sync::Arc<dyn effectcraft_render::FootageSource>,
+}
+
+fn arrange_with_groups(proj: &mut effectcraft_project::Project, cid: effectcraft_project::ItemId, req: &GroupArrange) -> Result<()> {
+    let mut comp_snap = proj.comp(cid).ok_or(EngineError::NoComp)?.clone();
+    let min_at = comp_snap.pinned_top_count();
+    let top_moved: Vec<LayerId> = req
+        .ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            let mut cur = comp_snap.layer(*id).and_then(|l| l.group_id);
+            let mut depth = 0usize;
+            while let Some(gid) = cur {
+                if req.ids.contains(&gid) {
+                    return false;
+                }
+                if depth >= 16 {
+                    break;
+                }
+                depth += 1;
+                cur = comp_snap.layer(gid).and_then(|g| g.group_id);
+            }
+            true
+        })
+        .collect();
+    let mut move_set: Vec<LayerId> = Vec::new();
+    for l in &comp_snap.layers {
+        if top_moved.contains(&l.id) {
+            if !move_set.contains(&l.id) {
+                move_set.push(l.id);
+            }
+            if l.group_folder {
+                for desc in comp_snap.group_descendants(l.id) {
+                    if !move_set.contains(&desc) && !comp_snap.layer(desc).is_some_and(Layer::is_pinned_top) {
+                        move_set.push(desc);
+                    }
+                }
+            }
+        }
+    }
+    let target_group = req.into_group.map(Some).or(req.set_group);
+    if let Some(Some(gid)) = target_group
+        && move_set.contains(&gid)
+    {
+        return Err(bad("layer.arrange", "cannot move a group folder into itself or its own descendant"));
+    }
+    if let Some(a) = req.above
+        && move_set.contains(&a)
+    {
+        return Err(bad("layer.arrange", "`above` must not be inside a moved group folder"));
+    }
+
+    let mut picked: Vec<Layer> = Vec::new();
+    comp_snap.layers.retain(|l| {
+        if move_set.contains(&l.id) {
+            picked.push(l.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let at = if let Some(gid) = req.into_group {
+        comp_snap.layers.iter().position(|l| l.id == gid).map_or(comp_snap.layers.len(), |i| i + 1).max(min_at)
+    } else if let Some(a) = req.above {
+        comp_snap.layers.iter().position(|l| l.id == a).unwrap_or(comp_snap.layers.len()).max(min_at)
+    } else {
+        match (req.how.as_str(), req.index) {
+            (_, Some(i)) => i.saturating_sub(1).min(comp_snap.layers.len()).max(min_at),
+            ("back", _) => comp_snap.layers.len(),
+            _ => min_at,
+        }
+    };
+    for (k, l) in picked.into_iter().enumerate() {
+        comp_snap.layers.insert((at + k).min(comp_snap.layers.len()), l);
+    }
+    if let Some(gid) = req.into_group
+        && let Some(folder) = comp_snap.layers.iter_mut().find(|l| l.id == gid)
+    {
+        folder.group_collapsed = false;
+    }
+    if let Some(new_gid) = target_group {
+        reparent_moved_layers(proj, cid, &mut comp_snap, &top_moved, new_gid, req);
+    }
+    let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+    *comp = comp_snap;
+    crate::cmd::model3d::sync_comp_blender_settings_layer(proj, cid);
+    Ok(())
+}
+
+fn reparent_moved_layers(
+    proj: &effectcraft_project::Project,
+    cid: effectcraft_project::ItemId,
+    comp_snap: &mut effectcraft_project::Comp,
+    top_moved: &[LayerId],
+    new_gid: Option<LayerId>,
+    req: &GroupArrange,
+) {
+    let mut reparent: Vec<LayerId> = Vec::new();
+    for id in top_moved {
+        if let Some(l) = comp_snap.layer(*id) {
+            let old_gid = l.group_id;
+            if old_gid != new_gid && (l.parent == old_gid || (new_gid.is_some() && l.parent.is_none())) {
+                reparent.push(*id);
+            }
+        }
+    }
+    let fixes = if reparent.is_empty() {
+        Vec::new()
+    } else {
+        let ectx = effectcraft_render::EvalCtx {
+            project: proj,
+            comp_id: cid,
+            comp: comp_snap,
+            time: req.time,
+            expr: req.expr.as_deref(),
+            footage: Some(req.footage.as_ref()),
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        super::parent::parent_fixes_for_comp(&ectx, &reparent, new_gid)
+    };
+    for l in comp_snap.layers.iter_mut() {
+        if top_moved.contains(&l.id) {
+            let old_gid = l.group_id;
+            l.group_id = new_gid;
+            if old_gid != new_gid && reparent.contains(&l.id) {
+                l.parent = new_gid;
+                if let Some(f) = fixes.iter().find(|f| f.layer == l.id) {
+                    f.apply(l);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = unlocked(s, cid, ids, "layer.arrange")?;
+    let ids: Vec<LayerId> = {
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        let filtered: Vec<LayerId> = ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| !l.is_pinned_top())).collect();
+        if filtered.is_empty() {
+            return Err(bad("layer.arrange", "pinned top layers cannot be reordered"));
+        }
+        filtered
+    };
     let how = str_p(p, "to").unwrap_or("front").to_string();
     let index = crate::cmd::uint_fit::<usize>(p, "index")?;
+    let into_group = match p.get("intoGroup").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+            let g = resolve_layer(comp, v).ok_or_else(|| bad("layer.arrange", "no such layer for `intoGroup`"))?;
+            if !comp.layer(g).is_some_and(|l| l.group_folder && !l.is_pinned_top()) {
+                return Err(bad("layer.arrange", "`intoGroup` must be a group folder"));
+            }
+            Some(g)
+        }
+        None => None,
+    };
+    let set_group: Option<Option<LayerId>> = match p.get("setGroup") {
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+            let g = resolve_layer(comp, v).ok_or_else(|| bad("layer.arrange", "no such layer for `setGroup`"))?;
+            if !comp.layer(g).is_some_and(|l| l.group_folder && !l.is_pinned_top()) {
+                return Err(bad("layer.arrange", "`setGroup` must be a group folder or null"));
+            }
+            Some(Some(g))
+        }
+        None => None,
+    };
     // `above`: put the layers right above that one (the timeline's drag to reorder).
     let above = match p.get("above") {
         Some(v) => {
@@ -176,24 +353,37 @@ pub(super) fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
+    let time = s.time();
+    let expr = s.expr.clone();
+    let footage = s.footage.clone();
+    let moving_any_folder = {
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        ids.iter().any(|id| comp.layer(*id).is_some_and(|l| l.group_folder))
+    };
+    if into_group.is_some() || set_group.is_some() || (above.is_some() && moving_any_folder) {
+        let req = GroupArrange { ids, how, index, above, into_group, set_group, time, expr, footage };
+        s.edit("Arrange Layers", None, |proj, _| arrange_with_groups(proj, cid, &req))?;
+        return Ok(Value::Null);
+    }
     s.edit("Arrange Layers", None, |proj, _| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        let min_at = comp.pinned_top_count();
         // Bring Forward / Send Backward move each layer one step past the next layer that isn't
         // moving (a run of selected layers moves as one; one already at the end stays).
         if above.is_none() && index.is_none() && matches!(how.as_str(), "forward" | "backward") {
             let picked = |l: &Layer| ids.contains(&l.id);
             let n = comp.layers.len();
             if how == "forward" {
-                for i in 1..n {
+                for i in (min_at + 1)..n {
                     if picked(&comp.layers[i]) && !picked(&comp.layers[i - 1]) {
                         let run_end = (i..n).find(|j| !picked(&comp.layers[*j])).unwrap_or(n);
                         comp.layers.rotate_range_left(i - 1..run_end, 1);
                     }
                 }
             } else {
-                for i in (0..n.saturating_sub(1)).rev() {
+                for i in (min_at..n.saturating_sub(1)).rev() {
                     if picked(&comp.layers[i]) && !picked(&comp.layers[i + 1]) {
-                        let run_start = (0..=i).rev().find(|j| !picked(&comp.layers[*j])).map_or(0, |j| j + 1);
+                        let run_start = (min_at..=i).rev().find(|j| !picked(&comp.layers[*j])).map_or(min_at, |j| j + 1);
                         comp.layers.rotate_range_right(run_start..=i + 1, 1);
                     }
                 }
@@ -210,10 +400,10 @@ pub(super) fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
             }
         });
         let at = match (how.as_str(), index) {
-            _ if above.is_some() => comp.layers.iter().position(|l| Some(l.id) == above).unwrap_or(comp.layers.len()),
-            (_, Some(i)) => i.saturating_sub(1).min(comp.layers.len()),
+            _ if above.is_some() => comp.layers.iter().position(|l| Some(l.id) == above).unwrap_or(comp.layers.len()).max(min_at),
+            (_, Some(i)) => i.saturating_sub(1).min(comp.layers.len()).max(min_at),
             ("back", _) => comp.layers.len(),
-            _ => 0,
+            _ => min_at,
         };
         for (k, l) in picked.into_iter().enumerate() {
             comp.layers.insert((at + k).min(comp.layers.len()), l);
@@ -236,8 +426,12 @@ fn unused_precomp_name(proj: &effectcraft_project::Project) -> String {
 pub(super) fn precompose(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "layer.precompose";
     let (cid, ids) = layers_p(s, p)?;
+    let ids: Vec<LayerId> = {
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| !l.is_pinned_top())).collect()
+    };
     if ids.is_empty() {
-        return Err(bad(c, "no layers"));
+        return Err(bad(c, "no precomposable layers"));
     }
     let name = match str_p(p, "name") {
         Some(n) => n.to_string(),

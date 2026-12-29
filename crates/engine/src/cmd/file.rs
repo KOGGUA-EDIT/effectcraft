@@ -78,6 +78,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // written by hand) is found next to the project file, as After Effects looks for footage
     // relative to the project (#652).
     let refused = crate::doc_path::resolve_footage(&mut proj, Some(&document));
+    crate::cmd::model3d::sync_blender_options(&mut proj);
     s.replace_project(proj, Some(path.to_string()));
     // The stamp belongs to the bytes just read, not to whatever the file holds now.
     s.project_stamp = stamp;

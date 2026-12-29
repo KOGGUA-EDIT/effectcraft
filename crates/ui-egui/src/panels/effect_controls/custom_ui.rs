@@ -7,7 +7,7 @@ use effectcraft_engine::effects::plugin::{
     PluginParams, UiCursor, UiDrawOp, UiEvent, UiEventButton, UiEventKind, UiGradientStop, UiTextAlign, flatten_params, flatten_texts, plugin,
     sanitize_ui_draw_ops,
 };
-use effectcraft_engine::project::LayerId;
+use effectcraft_engine::project::{LayerId, ParamUi};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PopoutKey {
@@ -30,6 +30,26 @@ fn is_popped_out(ctx: &egui::Context, layer_id: LayerId, effect_uid: u64, prop_u
     })
 }
 
+fn open_popout(ctx: &egui::Context, key: PopoutKey) {
+    ctx.data_mut(|d| {
+        let mut list = d.get_temp::<Vec<PopoutKey>>(popout_store_id()).unwrap_or_default();
+        if !list.iter().any(|k| k.layer_id == key.layer_id && k.effect_uid == key.effect_uid && k.prop_uid == key.prop_uid) {
+            list.push(key);
+            d.insert_temp(popout_store_id(), list);
+        }
+    });
+    ctx.request_repaint();
+}
+
+fn close_popout(ctx: &egui::Context, layer_id: LayerId, effect_uid: u64, prop_uid: u64) {
+    ctx.data_mut(|d| {
+        let mut list = d.get_temp::<Vec<PopoutKey>>(popout_store_id()).unwrap_or_default();
+        list.retain(|k| !(k.layer_id == layer_id && k.effect_uid == effect_uid && k.prop_uid == prop_uid));
+        d.insert_temp(popout_store_id(), list);
+    });
+    ctx.request_repaint();
+}
+
 fn toggle_popout(ctx: &egui::Context, key: PopoutKey) {
     ctx.data_mut(|d| {
         let mut list = d.get_temp::<Vec<PopoutKey>>(popout_store_id()).unwrap_or_default();
@@ -40,9 +60,10 @@ fn toggle_popout(ctx: &egui::Context, key: PopoutKey) {
         }
         d.insert_temp(popout_store_id(), list);
     });
+    ctx.request_repaint();
 }
 
-fn find_effect_group<'a>(layer: &'a Layer, effect_uid: u64) -> Option<&'a PropGroup> {
+pub(super) fn find_effect_group(layer: &Layer, effect_uid: u64) -> Option<&PropGroup> {
     let fx_root = layer.props.children.iter().find_map(|n| match n {
         Node::Group(g) if g.match_id == "effects" => Some(g),
         _ => None,
@@ -86,22 +107,79 @@ pub(crate) fn draw_popouts(app: &mut EffectcraftApp, ctx: &egui::Context) {
             reads: None,
         };
         let t = app.tokens;
+        let pop_size = match prop.ui {
+            ParamUi::CustomUi { popout_size: Some([w, h]), .. } if w.is_finite() && h.is_finite() => [w.clamp(320.0, 3840.0), h.clamp(220.0, 2160.0)],
+            _ => [960.0, 600.0],
+        };
         let vp_id = egui::ViewportId::from_hash_of(("ec-cui-popout", key.layer_id.0, key.effect_uid, key.prop_uid));
-        let builder = egui::ViewportBuilder::default().with_title(key.title.clone()).with_inner_size([680.0, 440.0]).with_min_inner_size([320.0, 220.0]);
+        let win_id = egui::Id::unique(("ec-cui-win", key.layer_id.0, key.effect_uid, key.prop_uid));
+        let builder = egui::ViewportBuilder::default().with_title(key.title.clone()).with_inner_size(pop_size).with_min_inner_size([320.0, 220.0]);
         let mut closed = false;
+        let mut plugin_close_req = false;
         let mut actions: Actions = vec![];
-        ctx.show_viewport_immediate(vp_id, builder, |vctx, _| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.panel_bg).inner_margin(egui::Margin::same(8))).show(vctx, |ui| {
-                let gr = ui.max_rect();
-                let p = ui.painter().clone();
-                let fx_scope = FxScope { effect: &key.effect_id, root: &fx_group, path: String::new() };
-                let cx = CustomUiRowCx { p: &p, layer: &layer, prop: &prop, fx: &fx_scope, ectx: &ectx, r: gr, x0: 0.0 };
-                render_canvas(app, ui, &cx, &mut actions, true, 1024);
-            });
-            if vctx.input(|i| i.viewport().close_requested()) {
+        let force_embedded = std::env::var_os("EFFECTCRAFT_POPOUT_EMBEDDED").is_some();
+
+        let mut draw_in_ui = |ui: &mut egui::Ui, app: &mut EffectcraftApp, actions: &mut Actions, close_req: &mut bool| {
+            let gr = ui.max_rect();
+            let p = ui.painter().clone();
+            let fx_scope = FxScope { effect: &key.effect_id, root: &fx_group, path: String::new() };
+            let cx = CustomUiRowCx { p: &p, layer: &layer, prop: &prop, fx: &fx_scope, ectx: &ectx, r: gr, x0: 0.0 };
+            render_canvas(app, ui, &cx, actions, true, 1024, close_req);
+        };
+
+        if force_embedded {
+            let mut win_open = true;
+            egui::Window::new(&key.title)
+                .id(win_id)
+                .default_size(pop_size)
+                .min_size([320.0, 220.0])
+                .resizable(true)
+                .collapsible(false)
+                .open(&mut win_open)
+                .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel_bg).inner_margin(egui::Margin::same(8)))
+                .show(ctx, |ui| {
+                    let avail = ui.available_size();
+                    ui.allocate_ui(avail, |ui| {
+                        draw_in_ui(ui, app, &mut actions, &mut plugin_close_req);
+                    });
+                });
+            if !win_open || plugin_close_req {
                 closed = true;
             }
-        });
+        } else {
+            ctx.show_viewport_immediate(vp_id, builder, |vctx, class| {
+                if class == egui::ViewportClass::EmbeddedWindow {
+                    let mut win_open = true;
+                    egui::Window::new(&key.title)
+                        .id(win_id)
+                        .default_size(pop_size)
+                        .min_size([320.0, 220.0])
+                        .resizable(true)
+                        .collapsible(false)
+                        .open(&mut win_open)
+                        .frame(egui::Frame::window(&vctx.global_style()).fill(t.panel_bg).inner_margin(egui::Margin::same(8)))
+                        .show(vctx, |ui| {
+                            let avail = ui.available_size();
+                            ui.allocate_ui(avail, |ui| {
+                                draw_in_ui(ui, app, &mut actions, &mut plugin_close_req);
+                            });
+                        });
+                    if !win_open || plugin_close_req {
+                        closed = true;
+                    }
+                } else {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.panel_bg).inner_margin(egui::Margin::same(8))).show(vctx, |ui| {
+                        draw_in_ui(ui, app, &mut actions, &mut plugin_close_req);
+                    });
+                    if plugin_close_req {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        closed = true;
+                    } else if vctx.input(|i| i.viewport().close_requested()) {
+                        closed = true;
+                    }
+                }
+            });
+        }
         if !actions.is_empty() {
             if ctx.input(|i| i.pointer.primary_down()) && actions.iter().any(|(id, _)| id == "prop.set") {
                 app.ui.viewer.property_interacting = true;
@@ -112,6 +190,9 @@ pub(crate) fn draw_popouts(app: &mut EffectcraftApp, ctx: &egui::Context) {
                 }
             }
             ctx.request_repaint();
+            if !force_embedded {
+                ctx.request_repaint_of(vp_id);
+            }
         }
         if !closed {
             keep.push(key);
@@ -158,10 +239,19 @@ pub(super) struct CustomUiRowCx<'a> {
 
 /// Render and handle interaction for a plug-in's `custom_ui` canvas below its property row.
 pub(super) fn custom_ui_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &CustomUiRowCx<'_>, actions: &mut Actions) {
-    render_canvas(app, ui, cx, actions, false, 512);
+    let mut unused_close = false;
+    render_canvas(app, ui, cx, actions, false, 512, &mut unused_close);
 }
 
-fn render_canvas(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &CustomUiRowCx<'_>, actions: &mut Actions, in_popout: bool, max_tex_dim: u32) {
+fn render_canvas(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    cx: &CustomUiRowCx<'_>,
+    actions: &mut Actions,
+    in_popout: bool,
+    max_tex_dim: u32,
+    popout_close_req: &mut bool,
+) {
     let CustomUiRowCx { p, layer, prop, fx, ectx, r, x0 } = *cx;
     let t = app.tokens;
     let uid = prop.uid;
@@ -169,13 +259,10 @@ fn render_canvas(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &CustomUiRowCx
         (r.min.x, r.max.x.max(r.min.x + 24.0), r.min.y, r.max.y.max(r.min.y + 24.0))
     } else {
         let l = (r.min.x + x0).min(r.max.x - 40.0);
-        let ri = (r.max.x - 12.0).max(l + 24.0);
-        (l, ri, r.min.y + 4.0, (r.max.y - 4.0).max(r.min.y + 24.0))
+        let ri = (r.max.x - 6.0).max(l + 24.0);
+        (l, ri, r.min.y + 2.0, (r.max.y - 2.0).max(r.min.y + 24.0))
     };
     let gr = Rect::from_min_max(pos2(left, top), pos2(right, bot));
-
-    p.rect_filled(gr, 4.0, t.field_bg);
-    p.rect_stroke(gr, 4.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
 
     let Some(pl) = plugin(fx.effect) else { return };
     let m = pl.manifest();
@@ -254,50 +341,67 @@ fn render_canvas(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &CustomUiRowCx
     };
     paint_ops(&clipped, gr, &ops_to_draw);
 
-    // Inline pop-out button (↗) to open this `custom_ui` in its own standalone OS window.
-    let mut popout_clicked = false;
-    let pop_btn = Rect::from_min_size(pos2(gr.max.x - 22.0, gr.min.y + 4.0), vec2(18.0, 18.0));
-    if !in_popout && gr.width() > 64.0 && gr.height() > 28.0 {
-        let popped = is_popped_out(ui.ctx(), layer.id, fx.root.uid, uid);
-        let pop_resp = ui.interact(pop_btn, egui::Id::unique(("ec-cui-pop", uid)), Sense::click());
-        let bg = if popped {
-            t.accent.gamma_multiply(0.85)
-        } else if pop_resp.hovered() {
-            Color32::from_rgba_unmultiplied(60, 68, 82, 220)
-        } else {
-            Color32::from_rgba_unmultiplied(24, 28, 36, 175)
-        };
-        p.rect_filled(pop_btn, 3.0, bg);
-        p.rect_stroke(pop_btn, 3.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
-        p.text(pop_btn.center(), Align2::CENTER_CENTER, "↗", Tokens::ui(11.0), Color32::WHITE);
-        pop_resp.clone().on_hover_text(if popped { "关闭独立窗口" } else { "在独立窗口中打开" });
-        if pop_resp.clicked() {
-            popout_clicked = true;
-            toggle_popout(
-                ui.ctx(),
-                PopoutKey {
-                    layer_id: layer.id,
-                    effect_uid: fx.root.uid,
-                    prop_uid: uid,
-                    title: format!("{} — {}", fx.root.name, prop.name),
-                    effect_id: fx.effect.to_string(),
-                    param_match_id: param_id.to_string(),
-                },
-            );
-        }
-    }
-
     // 3. Pointer / scroll interaction (`ec_ui_event`).
+    // Register the canvas interaction BEFORE the inline pop-out button so egui hit-tests the
+    // pop-out button on top of the canvas instead of letting `gr` swallow its clicks.
     let gid = egui::Id::unique(("ec-custom-ui", uid, in_popout));
     let resp = ui.interact(gr, gid, Sense::click_and_drag());
     if !in_popout {
         app.auto.add(&format!("effectControls.prop.{uid}.customUi"), gr, &prop.name);
     }
-    if popout_clicked {
+
+    // Inline pop-out button (↗) to open this `custom_ui` in its own standalone OS window
+    // (or launch a plugin-owned external editor window when declared).
+    let (allow_popout, param_external) = match prop.ui {
+        ParamUi::CustomUi { popout, external_editor, .. } => (popout, external_editor),
+        _ => (true, false),
+    };
+    let use_external = super::editor_sessions::should_use_external_editor(param_external, pl.as_ref(), param_id);
+    let show_pop_btn = !in_popout && allow_popout && gr.width() > 64.0 && gr.height() > 28.0;
+    let pop_ctx = PopBtnCx { gr, resp: &resp, use_external, layer_id: layer.id, fx, prop, param_id };
+    let (over_pop_btn, pop_clicked) = if show_pop_btn { draw_popout_button(app, ui, p, &pop_ctx) } else { (false, false) };
+    if pop_clicked {
         return;
     }
-    let over_pop_btn = !in_popout && gr.width() > 64.0 && gr.height() > 28.0 && resp.hover_pos().is_some_and(|hp| pop_btn.contains(hp));
 
+    let events_to_send = collect_ui_events(ui, gr, gid, &resp, over_pop_btn);
+
+    for (evt, merge_key) in events_to_send {
+        if let Ok(reply) = pl.ui_event(param_id, &pp, layer_time, &state, &evt) {
+            if let Some(cur) = reply.cursor {
+                ui.ctx().set_cursor_icon(map_cursor(cur));
+            }
+            for upd in reply.set_params {
+                if let Some(target) = find_prop_by_match_id(fx.root, &upd.id) {
+                    actions.push((
+                        "prop.set".into(),
+                        json!({
+                            "layer": layer.id.0,
+                            "prop": target.uid,
+                            "value": upd.value,
+                            "merge": merge_key,
+                            "selected": true,
+                        }),
+                    ));
+                }
+            }
+            let open_cx = OpenActionCx { layer_id: layer.id, fx, prop, param_id, use_external, in_popout };
+            apply_ui_event_open_action(app, ui.ctx(), &open_cx, reply.open_external_editor, reply.open_popout, popout_close_req);
+            if reply.repaint {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    if in_popout {
+        // Ignore unused variable warning if any.
+        let _ = (t, fx);
+    }
+}
+
+fn collect_ui_events(ui: &egui::Ui, gr: Rect, gid: egui::Id, resp: &egui::Response, over_pop_btn: bool) -> Vec<(UiEvent, Option<String>)> {
+    if over_pop_btn {
+        return Vec::new();
+    }
     let (shift, alt, ctrl, scroll_delta, any_pressed, any_released) = ui.input(|i| {
         (
             i.modifiers.shift,
@@ -336,10 +440,8 @@ fn render_canvas(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &CustomUiRowCx
         scroll_y: sy,
     };
 
-    let mut events_to_send: Vec<(UiEvent, Option<String>)> = Vec::new();
-    if over_pop_btn {
-        // Let the pop-out button consume clicks without forwarding them to the canvas.
-    } else if resp.double_clicked() {
+    let mut events_to_send = Vec::new();
+    if resp.double_clicked() {
         events_to_send.push((make_event(UiEventKind::DoubleClick, 0.0, 0.0, 0.0, 0.0), None));
     } else if resp.hovered() && any_pressed {
         events_to_send.push((make_event(UiEventKind::Down, 0.0, 0.0, 0.0, 0.0), Some(gesture_key(ui, gid, true))));
@@ -353,34 +455,148 @@ fn render_canvas(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &CustomUiRowCx
     } else if resp.hovered() {
         events_to_send.push((make_event(UiEventKind::Hover, 0.0, 0.0, 0.0, 0.0), None));
     }
+    events_to_send
+}
 
-    for (evt, merge_key) in events_to_send {
-        if let Ok(reply) = pl.ui_event(param_id, &pp, layer_time, &state, &evt) {
-            if let Some(cur) = reply.cursor {
-                ui.ctx().set_cursor_icon(map_cursor(cur));
-            }
-            for upd in reply.set_params {
-                if let Some(target) = find_prop_by_match_id(fx.root, &upd.id) {
-                    actions.push((
-                        "prop.set".into(),
-                        json!({
-                            "layer": layer.id.0,
-                            "prop": target.uid,
-                            "value": upd.value,
-                            "merge": merge_key,
-                            "selected": true,
-                        }),
-                    ));
-                }
-            }
-            if reply.repaint {
-                ui.ctx().request_repaint();
-            }
-        }
+struct PopBtnCx<'a> {
+    gr: Rect,
+    resp: &'a egui::Response,
+    use_external: bool,
+    layer_id: LayerId,
+    fx: &'a FxScope<'a>,
+    prop: &'a Property,
+    param_id: &'a str,
+}
+
+fn draw_popout_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, cx: &PopBtnCx<'_>) -> (bool, bool) {
+    let t = app.tokens;
+    let uid = cx.prop.uid;
+    let pop_btn = Rect::from_min_size(pos2(cx.gr.max.x - 22.0, cx.gr.min.y + 4.0), vec2(18.0, 18.0));
+    let popped =
+        if cx.use_external { app.editor_sessions.is_open(cx.layer_id, cx.fx.root.uid, uid) } else { is_popped_out(ui.ctx(), cx.layer_id, cx.fx.root.uid, uid) };
+    let pop_resp = ui.interact(pop_btn, egui::Id::unique(("ec-cui-pop", uid)), Sense::click());
+    let bg = if popped {
+        t.accent.gamma_multiply(0.85)
+    } else if pop_resp.hovered() {
+        Color32::from_rgba_unmultiplied(60, 68, 82, 220)
+    } else {
+        Color32::from_rgba_unmultiplied(24, 28, 36, 175)
+    };
+    p.rect_filled(pop_btn, 3.0, bg);
+    p.rect_stroke(pop_btn, 3.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+    p.text(pop_btn.center(), Align2::CENTER_CENTER, "↗", Tokens::ui(11.0), Color32::WHITE);
+    let tip = if cx.use_external {
+        if popped { "聚焦外部编辑器窗口" } else { "打开外部编辑器窗口" }
+    } else if popped {
+        "关闭独立窗口"
+    } else {
+        "在独立窗口中打开"
+    };
+    pop_resp.clone().on_hover_text(tip);
+    let over = pop_resp.hovered()
+        || cx.resp.hover_pos().is_some_and(|hp| pop_btn.contains(hp))
+        || cx.resp.interact_pointer_pos().is_some_and(|hp| pop_btn.contains(hp));
+    if !pop_resp.clicked() {
+        return (over, false);
     }
-    if in_popout {
-        // Ignore unused variable warning if any.
-        let _ = (t, fx);
+    let title = format!("{} — {}", cx.fx.root.name, cx.prop.name);
+    if cx.use_external {
+        super::editor_sessions::open_or_focus(
+            app,
+            ui.ctx(),
+            &super::editor_sessions::OpenTarget {
+                layer_id: cx.layer_id,
+                effect_uid: cx.fx.root.uid,
+                prop_uid: uid,
+                title,
+                effect_id: cx.fx.effect.to_string(),
+                param_match_id: cx.param_id.to_string(),
+            },
+        );
+    } else {
+        toggle_popout(
+            ui.ctx(),
+            PopoutKey {
+                layer_id: cx.layer_id,
+                effect_uid: cx.fx.root.uid,
+                prop_uid: uid,
+                title,
+                effect_id: cx.fx.effect.to_string(),
+                param_match_id: cx.param_id.to_string(),
+            },
+        );
+    }
+    ui.ctx().request_repaint();
+    (over, true)
+}
+
+struct OpenActionCx<'a> {
+    layer_id: LayerId,
+    fx: &'a FxScope<'a>,
+    prop: &'a Property,
+    param_id: &'a str,
+    use_external: bool,
+    in_popout: bool,
+}
+
+fn apply_ui_event_open_action(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    cx: &OpenActionCx<'_>,
+    open_external: Option<bool>,
+    open_pop: Option<bool>,
+    popout_close_req: &mut bool,
+) {
+    let uid = cx.prop.uid;
+    let target = || super::editor_sessions::OpenTarget {
+        layer_id: cx.layer_id,
+        effect_uid: cx.fx.root.uid,
+        prop_uid: uid,
+        title: format!("{} — {}", cx.fx.root.name, cx.prop.name),
+        effect_id: cx.fx.effect.to_string(),
+        param_match_id: cx.param_id.to_string(),
+    };
+    if let Some(open) = open_external {
+        if open && super::editor_sessions::external_editors_enabled() {
+            super::editor_sessions::open_or_focus(app, ctx, &target());
+        } else if !open {
+            super::editor_sessions::close_session(app, cx.layer_id, cx.fx.root.uid, uid);
+        }
+        ctx.request_repaint();
+        return;
+    }
+    match (open_pop, cx.use_external, cx.in_popout) {
+        (Some(true), true, _) => {
+            super::editor_sessions::open_or_focus(app, ctx, &target());
+            ctx.request_repaint();
+        }
+        (Some(false), true, _) => {
+            super::editor_sessions::close_session(app, cx.layer_id, cx.fx.root.uid, uid);
+            ctx.request_repaint();
+        }
+        (Some(true), false, false) => {
+            open_popout(
+                ctx,
+                PopoutKey {
+                    layer_id: cx.layer_id,
+                    effect_uid: cx.fx.root.uid,
+                    prop_uid: uid,
+                    title: format!("{} — {}", cx.fx.root.name, cx.prop.name),
+                    effect_id: cx.fx.effect.to_string(),
+                    param_match_id: cx.param_id.to_string(),
+                },
+            );
+            ctx.request_repaint();
+        }
+        (Some(false), false, true) => {
+            *popout_close_req = true;
+            ctx.request_repaint();
+        }
+        (Some(false), false, false) => {
+            close_popout(ctx, cx.layer_id, cx.fx.root.uid, uid);
+            ctx.request_repaint();
+        }
+        _ => {}
     }
 }
 
@@ -400,7 +616,7 @@ fn compute_pixel_cache_key(effect_uid: u64, prop_uid: u64, flat: &[f64], state: 
     hasher.finish()
 }
 
-fn find_prop_by_match_id<'a>(g: &'a PropGroup, id: &str) -> Option<&'a Property> {
+pub(super) fn find_prop_by_match_id<'a>(g: &'a PropGroup, id: &str) -> Option<&'a Property> {
     for node in &g.children {
         match node {
             Node::Prop(p) if p.match_id == id => return Some(p),

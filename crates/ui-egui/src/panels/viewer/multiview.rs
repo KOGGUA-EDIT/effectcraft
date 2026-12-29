@@ -206,6 +206,28 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
             if outline.len() > 2 {
                 painter.add(egui::Shape::closed_line(outline.iter().map(|p| map.to_screen(*p)).collect(), Stroke::new(1.0, col)));
             }
+            if l.is_3d()
+                && !l.is_camera()
+                && !l.is_light()
+                && let Some(tr) = l.transform()
+            {
+                let a = ectx.v3(l, tr, "anchor", [0.0; 3]);
+                if let Some(pt) = super::geometry::anchor_in_comp(ectx, l) {
+                    let s = map.to_screen(pt);
+                    for g in axis_arrows(ectx, l, a, map) {
+                        painter.arrow(g.tail, g.tip - g.tail, Stroke::new(2.0, g.color));
+                        if !l.switches.locked && map.area.contains(g.tip) {
+                            app.auto.add(&format!("viewer.pane.{pos}.gizmo.{}.{}", l.id.0, g.name), Rect::from_center_size(g.tip, vec2(12.0, 12.0)), "3D axis");
+                        }
+                    }
+                    painter.circle_filled(s, 5.5, Color32::from_black_alpha(170));
+                    painter.circle_filled(s, 4.0, Color32::WHITE);
+                    painter.circle_stroke(s, 4.0, Stroke::new(1.5, col));
+                    if !l.switches.locked && map.area.contains(s) {
+                        app.auto.add(&format!("viewer.pane.{pos}.gizmo.{}.xy", l.id.0), Rect::from_center_size(s, vec2(14.0, 14.0)), "3D XY move");
+                    }
+                }
+            }
             continue;
         };
         painter.add(egui::Shape::closed_line(q.iter().map(|p| map.to_screen(*p)).collect(), Stroke::new(1.0, col)));

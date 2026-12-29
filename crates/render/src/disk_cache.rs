@@ -77,6 +77,8 @@ pub enum Kind {
     /// Decoded footage channels (an OpenEXR frame's planes, #3271): read instead of decoding
     /// the file again, after RAM let them go or in the next session.
     Plane,
+    /// Persistent blob entries belonging to plug-in declared cache pools (`persist: true`).
+    Plugin,
 }
 
 impl Kind {
@@ -87,6 +89,7 @@ impl Kind {
             Kind::Layer => "layers",
             Kind::Matte => "mattes",
             Kind::Plane => "planes",
+            Kind::Plugin => "plugins",
         }
     }
     fn tag(self) -> u8 {
@@ -95,6 +98,7 @@ impl Kind {
             Kind::Layer => 2,
             Kind::Matte => 3,
             Kind::Plane => 4,
+            Kind::Plugin => 5,
         }
     }
 }
@@ -610,7 +614,7 @@ struct PurgeName {
 
 impl PurgeName {
     const PREFIX: &'static str = "purged-";
-    const KINDS: [Kind; 4] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane];
+    const KINDS: [Kind; 5] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane, Kind::Plugin];
 
     const OWNER: &'static str = ".owner";
 
@@ -1172,7 +1176,7 @@ impl DiskCache {
     /// record is left out: its files are never served, and the open deletes them.
     pub fn rescan(&self) {
         let mut found: Vec<(std::time::SystemTime, Kind, u128, u64)> = vec![];
-        for kind in [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane] {
+        for kind in PurgeName::KINDS {
             if pending(&self.dir, kind) {
                 continue;
             }
@@ -2131,6 +2135,24 @@ impl DiskCache {
         let _ = self.enqueue_format(Kind::Matte, k, FORMAT_RGBA8, Payload::Lz4(seg.to_bytes()), None);
     }
 
+    /// Read a persistent blob written by [`DiskCache::put_plugin_blob`] for a plug-in cache pool.
+    pub fn get_plugin_blob(&self, key: u128) -> Option<Vec<u8>> {
+        let p = self.read(Kind::Plugin, key)?;
+        let raw = decompress_checked(&p, None).filter(|b| b.len() <= effectcraft_effects::plugin_cache::MAX_ENTRY_BYTES);
+        if raw.is_none() {
+            self.discard(Kind::Plugin, key);
+        }
+        raw
+    }
+
+    /// Queue a plug-in cache pool blob for persistent LZ4-compressed storage.
+    pub fn put_plugin_blob(&self, key: u128, data: &[u8]) {
+        if data.len() > effectcraft_effects::plugin_cache::MAX_ENTRY_BYTES || self.contains(Kind::Plugin, key) {
+            return;
+        }
+        let _ = self.enqueue_format(Kind::Plugin, key, FORMAT_RGBA8, Payload::Lz4(data.to_vec()), None);
+    }
+
     /// Make the frame at key `from` the frame at key `to` too (an edit that can't change it gave
     /// its comp a new content key): a hard link to the same file, or a copy where the file system
     /// has no links or the cache is in a Nightly profile. `false` when `from` isn't cached, `to`
@@ -2363,6 +2385,15 @@ impl effectcraft_effects::roto::SegStore for DiskCache {
     }
     fn put_seg(&self, key: u64, scale: f64, seg: &effectcraft_effects::roto::FrameSeg) {
         DiskCache::put_seg(self, key, scale, seg);
+    }
+}
+
+impl effectcraft_effects::plugin_cache::PluginCacheStore for DiskCache {
+    fn get_plugin_blob(&self, key: u128) -> Option<Vec<u8>> {
+        DiskCache::get_plugin_blob(self, key)
+    }
+    fn put_plugin_blob(&self, key: u128, data: &[u8]) {
+        DiskCache::put_plugin_blob(self, key, data);
     }
 }
 
@@ -3159,6 +3190,28 @@ mod tests {
         dc.flush();
         dc.set_max_bytes(1);
         assert!(dc.keys(Kind::Matte).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_blobs_round_trip_reopen_and_clear() {
+        let dir = tmpdir("plugin-blob");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let payload = vec![0xab; 4096];
+        let key: u128 = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210;
+        assert!(dc.get_plugin_blob(key).is_none());
+        dc.put_plugin_blob(key, &payload);
+        dc.flush();
+        assert_eq!(dc.get_plugin_blob(key), Some(payload.clone()));
+        assert_eq!(dc.keys(Kind::Plugin).len(), 1);
+        drop(dc);
+
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        assert_eq!(dc.get_plugin_blob(key), Some(payload));
+        let purged = dc.clear();
+        assert_eq!(purged.delete(|_, _| true), Some(0));
+        assert!(dc.keys(Kind::Plugin).is_empty());
+        assert!(dc.get_plugin_blob(key).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

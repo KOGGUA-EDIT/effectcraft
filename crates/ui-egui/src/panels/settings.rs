@@ -252,6 +252,9 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                     };
                     reg(app, &id, &r, label);
                 }
+                if key == "general.language" {
+                    translation_packs_ui(app, ui, t, acts);
+                }
                 if key == "disk.diskCacheMaxGb" {
                     disk_cache_limit_ui(app, ui, t);
                 }
@@ -263,6 +266,45 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
             }
         }
     }
+}
+
+/// Settings ▸ General, under Language: explain the three external JSON translation pack locations
+/// and expose buttons to export a template, open the local folder, or reload edited packs.
+fn translation_packs_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut Vec<Act>) {
+    let lang = crate::i18n::language(app);
+    let config_dir = if cfg!(target_arch = "wasm32") { None } else { app.session.config.as_ref().and_then(|c| c.dir()) };
+    ui.add_space(2.0);
+    ui.indent("settings-i18n-packs", |ui| {
+        let heading = match &config_dir {
+            Some(dir) => tr_args("Language packs ({}): {}", &[&lang, &dir.display()]),
+            None => tr_args("Language packs ({}): <settings>", &[&lang]),
+        };
+        ui.label(RichText::new(heading).color(t.text_dim));
+        ui.label(
+            RichText::new(tr(
+                "Place Translations/<lang>.json (UI, menus, effects), Plug-ins/translations/<lang>.json (per-plug-in params and _name), or Scripts/translations/<lang>.json (ScriptUI).",
+            ))
+            .color(t.text_faint),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let export = ui.button(tr("Export Template…"));
+            reg(app, "settings.i18n.exportTemplate", &export, "Export Template…");
+            if export.clicked() {
+                acts.push(Act::Run("i18n.exportTemplate".into(), json!({"language": lang})));
+            }
+            let open = ui.add_enabled(config_dir.is_some(), egui::Button::new(tr("Open Folder")));
+            reg(app, "settings.i18n.openFolder", &open, "Open Folder");
+            if open.clicked() {
+                acts.push(Act::Run("i18n.openTranslationsFolder".into(), json!({"scope": "ui"})));
+            }
+            let reload = ui.button(tr("Reload Packs"));
+            reg(app, "settings.i18n.reloadPacks", &reload, "Reload Packs");
+            if reload.clicked() {
+                acts.push(Act::Run("i18n.reloadPacks".into(), json!({})));
+            }
+        });
+    });
+    ui.add_space(4.0);
 }
 
 /// The hint of Network Footage Locations: what the field takes.

@@ -8,8 +8,10 @@ use super::{
 /// Solo scope matches the renderer: any soloed AV layer activates it at every time (as in After
 /// Effects), even when hidden, locked or outside its in-out range.
 fn hit_testable_layers(comp: &Comp, time: Tick) -> impl Iterator<Item = &Layer> {
-    let any_solo = comp.layers.iter().any(|l| l.switches.solo && l.source.is_av());
-    comp.layers.iter().filter(move |l| l.is_active_at(time) && l.switches.video && !l.is_camera() && !l.is_light() && (!any_solo || l.switches.solo))
+    let any_solo = comp.any_solo();
+    comp.layers
+        .iter()
+        .filter(move |l| l.is_active_at(time) && comp.effective_video(l) && !l.is_camera() && !l.is_light() && (!any_solo || comp.effective_solo(l)))
 }
 
 /// Visible, unlocked layers eligible for viewer hit tests, in front-to-back order.

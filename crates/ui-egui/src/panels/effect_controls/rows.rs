@@ -77,6 +77,7 @@ struct PropCx<'a> {
     layer: &'a Layer,
     group: &'a PropGroup,
     prop: &'a Property,
+    effect_id: Option<&'a str>,
     r: Rect,
     vx: f32,
     cy: f32,
@@ -157,6 +158,7 @@ fn prop_row(
     layer: &Layer,
     group: &PropGroup,
     prop: &Property,
+    effect_id: Option<&str>,
     ectx: &EvalCtx,
     r: Rect,
     indent: f32,
@@ -227,8 +229,15 @@ fn prop_row(
         _ => vx,
     };
     let name_clip = Rect::from_min_max(pos2(swr.max.x + 6.0, r.min.y), pos2(vx - 6.0, r.max.y));
+    let shown_prop_name = crate::i18n::effect_params::label(effect_id, &prop.name);
     app.auto.add(&format!("effectControls.prop.{uid}.name"), name_clip, &prop.name);
-    p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(pos2(swr.max.x + 6.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(12.0), t.text);
+    p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
+        pos2(swr.max.x + 6.0, cy),
+        Align2::LEFT_CENTER,
+        shown_prop_name.as_ref(),
+        Tokens::ui(12.0),
+        t.text,
+    );
     let name_response = ui.interact(name_clip, egui::Id::unique(("ec-prop-name", uid)), Sense::click());
     if name_response.double_clicked() {
         reveal_in_timeline(app, ui.ctx(), layer.id.0, uid);
@@ -236,7 +245,7 @@ fn prop_row(
     app.auto.add(&format!("effectControls.prop.{uid}.name"), name_clip, &prop.name);
     // With several layers selected the edit applies to the same effect property of each (#491).
     let scrub = ui.ctx().dragged_id().is_some() && ui.input(|i| i.pointer.is_decidedly_dragging());
-    let cx = PropCx { p, layer, group, prop, r, vx, cy, swr, t, uid, scrub };
+    let cx = PropCx { p, layer, group, prop, effect_id, r, vx, cy, swr, t, uid, scrub };
     match &value {
         Value::Scalar(_) if matches!(prop.ui, ParamUi::Mask) => value_mask(app, ui, &cx, &value, actions),
         Value::Scalar(_) if matches!(prop.ui, ParamUi::Angle) => value_angle(app, ui, &cx, &value, actions),
@@ -277,10 +286,7 @@ fn value_mask(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     };
     let PropCx { t, uid, cy, vx, r, layer, prop, .. } = *cx;
     // A mask of this layer ("Path" popup).
-    let mut opts = vec!["None".to_string()];
-    if let Some(m) = layer.masks() {
-        opts.extend(m.groups().map(|g| g.name.clone()));
-    }
+    let opts = widgets::mask_options(layer);
     let i = v.round().max(0.0) as usize;
     let label = opts.get(i).cloned().unwrap_or_else(|| format!("Mask {i}"));
     let dr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - 56.0).clamp(80.0, 200.0), 18.0));
@@ -428,11 +434,12 @@ fn value_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
     let Value::Bool(b) = value else {
         return;
     };
-    let PropCx { t, uid, cy, vx, p, prop, .. } = *cx;
+    let PropCx { t, uid, cy, vx, p, prop, effect_id, .. } = *cx;
+    let shown = crate::i18n::effect_params::label(effect_id, &prop.name);
     let cr = Rect::from_min_size(pos2(vx, cy - 8.0), vec2(16.0, 16.0));
-    let label = p.text(pos2(cr.max.x + 6.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(12.0), t.text_dim);
+    let label = p.text(pos2(cr.max.x + 6.0, cy), Align2::LEFT_CENTER, shown.as_ref(), Tokens::ui(12.0), t.text_dim);
     let resp = widgets::checkbox_labelled(ui, cr, label, *b, &t, egui::Id::unique(("ec-b", uid)));
-    widgets::checkbox_semantics(&resp, &prop.name, *b != resp.changed());
+    widgets::checkbox_semantics(&resp, shown.as_ref(), *b != resp.changed());
     if resp.changed() {
         cx.set_step(actions, json!(!b));
     }
@@ -443,16 +450,17 @@ fn value_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
     let Value::Enum(i) = value else {
         return;
     };
-    let PropCx { t, uid, cy, vx, r, p, prop, .. } = *cx;
+    let PropCx { t, uid, cy, vx, r, p, prop, effect_id, .. } = *cx;
     if let ParamUi::Popup { options } = &prop.ui {
-        let widest = options.iter().map(|o| p.layout_no_wrap(o.clone(), Tokens::ui(11.5), t.text).size().x).fold(0.0, f32::max);
+        let shown_options: Vec<String> = options.iter().map(|o| crate::i18n::effect_params::label(effect_id, o).into_owned()).collect();
+        let widest = shown_options.iter().map(|o| p.layout_no_wrap(o.clone(), Tokens::ui(11.5), t.text).size().x).fold(0.0, f32::max);
         let dr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((widest + 30.0).clamp(80.0, (r.max.x - vx - 56.0).max(80.0)), 18.0));
         let pop = egui::Id::unique(("ec-epop", uid));
-        if widgets::dropdown(ui, dr, options.get(*i as usize).map(String::as_str).unwrap_or(""), &t, egui::Id::unique(("ec-e", uid))).clicked() {
+        if widgets::dropdown(ui, dr, shown_options.get(*i as usize).map(String::as_str).unwrap_or(""), &t, egui::Id::unique(("ec-e", uid))).clicked() {
             widgets::open_popup(ui, pop);
         }
         app.auto.add(&format!("effectControls.prop.{uid}.value"), dr, &prop.name);
-        if let Some(ni) = widgets::popup_menu(ui, pop, dr.left_bottom(), options, Some(*i as usize)) {
+        if let Some(ni) = widgets::popup_menu(ui, pop, dr.left_bottom(), &shown_options, Some(*i as usize)) {
             cx.set_step(actions, json!(ni));
         }
     }
@@ -500,7 +508,8 @@ fn value_layer_ref(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, val
         // Source / Masks / Effects & Masks (the hidden companion parameter).
         if let Some(src) = group.get(&effectcraft_engine::effects::layer_source_id(&prop.match_id)) {
             let si = src.value.as_enum() as usize;
-            let opts: Vec<String> = effectcraft_engine::effects::LAYER_SOURCE_OPTIONS.iter().map(|s| s.to_string()).collect();
+            let opts: Vec<String> =
+                effectcraft_engine::effects::LAYER_SOURCE_OPTIONS.iter().map(|s| crate::i18n::effect_params::label(cx.effect_id, s).into_owned()).collect();
             let sr = Rect::from_min_size(pos2(dr.max.x + 6.0, cy - 9.0), vec2(((r.max.x - dr.max.x) - 64.0).clamp(70.0, 120.0), 18.0));
             let spop = egui::Id::unique(("ec-lspop", uid));
             if widgets::dropdown(ui, sr, opts.get(si).map(String::as_str).unwrap_or(""), &t, egui::Id::unique(("ec-ls", uid))).clicked() {
@@ -548,7 +557,7 @@ fn value_file(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     let shown = if s.trim().is_empty() {
         crate::i18n::tr("None").to_string()
     } else if s.contains('\n') {
-        prop.name.clone()
+        crate::i18n::effect_params::label(cx.effect_id, &prop.name).into_owned()
     } else {
         effectcraft_engine::sequence::file_name(s)
     };
@@ -592,7 +601,8 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     let cut = !resp.has_focus() && ui.painter().layout_no_wrap(buf.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x > fr.width() - 17.0;
     let resp = if cut { resp.on_hover_text(buf.clone()) } else { resp };
     // The field has no visible hint: give the screen reader the parameter's name.
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
+    let shown_name = crate::i18n::effect_params::label(cx.effect_id, &prop.name).into_owned();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &shown_name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
     if resp.lost_focus() {
         if edited && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -876,6 +886,14 @@ pub(super) fn toggle_closed(app: &mut EffectcraftApp, g: &PropGroup, open: bool,
     }
 }
 
+/// Whether a plug-in parameter group contains any visible descendant property.
+fn has_visible_descendant(g: &PropGroup, layer: &Layer, ectx: &EvalCtx, fx: &FxScope) -> bool {
+    g.children.iter().any(|c| match c {
+        Node::Prop(pr) => !matches!(pr.ui, ParamUi::Hidden) && !(pr.three_d_only && !layer.is_3d()) && fx.shown(layer, ectx, &pr.match_id),
+        Node::Group(sg) => fx.shown(layer, ectx, &sg.match_id) && has_visible_descendant(sg, layer, ectx, &fx.sub(&sg.match_id)),
+    })
+}
+
 /// Lays out one property group's rows below `*y` (which it advances), recursing into open
 /// subgroups: one row per visible property with its controls, plus the dial or slider row when its
 /// slider is open, and an inline editor for groups that have one. Rows scrolled out of `rect` are
@@ -892,10 +910,13 @@ pub(super) fn group_rows(
     rect: Rect,
     y: &mut f32,
     depth: usize,
+    guide: Option<(f32, f32)>,
     fx: &FxScope,
     actions: &mut Actions,
 ) {
     let t = app.tokens;
+    let guide_slot = guide.map(|_| p.add(egui::Shape::Noop));
+    let mut branches: Vec<(f32, f32)> = Vec::new();
     for c in &g.children {
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
         match c {
@@ -905,10 +926,18 @@ pub(super) fn group_rows(
                 }
                 *y += ROW;
                 let indent = PARAM_NAME_X - 13.0 + TREE_INDENT * depth as f32;
+                let tx = if matches!(pr.ui, ParamUi::Slider { .. } | ParamUi::Angle | ParamUi::Curve { .. } | ParamUi::CustomUi { .. }) {
+                    r.min.x + indent - 20.0
+                } else if !pr.static_only {
+                    r.min.x + indent - 9.0
+                } else {
+                    r.min.x + indent + 9.0
+                };
+                branches.push((r.center().y, tx));
                 let visible = !(r.max.y < rect.min.y || r.min.y > rect.max.y);
                 if visible {
                     app.auto.add(&format!("effectControls.row.{}", pr.uid), r, &pr.name);
-                    let dims = prop_row(app, ui, p, layer, g, pr, ectx, r, indent, actions);
+                    let dims = prop_row(app, ui, p, layer, g, pr, Some(fx.effect), ectx, r, indent, actions);
                     // A Timeline pick whip can be dropped here (After Effects).
                     crate::panels::timeline::whip_target(ui.ctx(), r.intersect(rect), layer.id.0, pr.uid, dims);
                 }
@@ -921,19 +950,14 @@ pub(super) fn group_rows(
                     if cr.max.y >= rect.min.y && cr.min.y <= rect.max.y {
                         curve_row(app, ui, &CurveRowCx { p, layer, prop: pr, ectx, r: cr, x0: indent + 18.0, rgb }, actions);
                     }
-                } else if let ParamUi::CustomUi { height, expanded } = pr.ui
+                } else if let ParamUi::CustomUi { height, expanded, .. } = pr.ui
                     && super::custom_ui::is_open(app, pr.uid, expanded)
                 {
                     let ch = height.max(24.0);
                     let cr = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ch));
                     *y += ch;
                     if cr.max.y >= rect.min.y && cr.min.y <= rect.max.y {
-                        super::custom_ui::custom_ui_row(
-                            app,
-                            ui,
-                            &super::custom_ui::CustomUiRowCx { p, layer, prop: pr, fx, ectx, r: cr, x0: indent + 18.0 },
-                            actions,
-                        );
+                        super::custom_ui::custom_ui_row(app, ui, &super::custom_ui::CustomUiRowCx { p, layer, prop: pr, fx, ectx, r: cr, x0: 6.0 }, actions);
                     }
                 } else if app.ui.fx_slider_open.contains(&pr.uid) {
                     if matches!(pr.ui, ParamUi::Angle) {
@@ -953,23 +977,28 @@ pub(super) fn group_rows(
             }
             Node::Group(sg) => {
                 // Paint strokes live in the Timeline only (AE's Paint shows Paint on Transparent).
-                if effectcraft_engine::effects::paint::is_paint(g) || !fx.shown(layer, ectx, &sg.match_id) {
+                let sub = fx.sub(&sg.match_id);
+                if effectcraft_engine::effects::paint::is_paint(g)
+                    || !fx.shown(layer, ectx, &sg.match_id)
+                    || (!fx.effect.starts_with("ec.") && !has_visible_descendant(sg, layer, ectx, &sub))
+                {
                     continue;
                 }
                 *y += ROW;
                 let open = !app.ui.fx_closed.contains(&sg.uid);
                 let tw = Rect::from_center_size(pos2(r.min.x + PARAM_NAME_X - 12.0 + TREE_INDENT * depth as f32, r.center().y), vec2(12.0, 12.0));
+                branches.push((r.center().y, tw.center().x - 6.0));
                 if r.max.y >= rect.min.y && r.min.y <= rect.max.y {
                     app.auto.add(&format!("effectControls.row.{}", sg.uid), r, &sg.name);
                     app.auto.add(&format!("effectControls.group.{}.twirl", sg.uid), tw, &sg.name);
                     if widgets::twirl(ui, tw, open, egui::Id::unique(("ec-g", sg.uid)), &t).clicked() {
                         toggle_closed(app, sg, open, ui.input(|i| i.modifiers.alt || i.modifiers.command));
                     }
-                    let name = p.text(pos2(tw.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &sg.name, Tokens::ui(12.0), t.text);
+                    let shown_group = crate::i18n::effect_params::label(Some(fx.effect), &sg.name);
+                    let name = p.text(pos2(tw.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, shown_group.as_ref(), Tokens::ui(12.0), t.text);
                     app.auto.add(&format!("effectControls.group.{}.name", sg.uid), name, &sg.name);
                 }
                 if open {
-                    let sub = fx.sub(&sg.match_id);
                     // A visual editor for the group's hidden parameters (Lumetri curves, …).
                     let eh = crate::panels::fx_editors::inline_height(fx.effect, &sub.path, rect.width());
                     if eh > 0.0 {
@@ -979,9 +1008,16 @@ pub(super) fn group_rows(
                             crate::panels::fx_editors::inline_editor(app, ui, p, layer, fx.root, sg, fx.effect, &sub.path, ectx, er, actions);
                         }
                     }
-                    group_rows(app, ui, p, layer, sg, ectx, rect, y, depth + 1, &sub, actions);
+                    group_rows(app, ui, p, layer, sg, ectx, rect, y, depth + 1, Some((tw.center().x, tw.max.y + 1.0)), &sub, actions);
                 }
             }
         }
+    }
+    if let (Some(slot), Some((trunk_x, trunk_top_y))) = (guide_slot, guide)
+        && let Some(&(last_y, _)) = branches.last()
+        && trunk_top_y <= rect.max.y
+        && last_y >= rect.min.y
+    {
+        p.set(slot, widgets::tree_guide_shape(widgets::tree_guide_stroke(&t), trunk_x, trunk_top_y, &branches));
     }
 }

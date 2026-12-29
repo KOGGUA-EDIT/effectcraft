@@ -871,8 +871,10 @@ impl Session {
             // item's Solo Switches and Guide Layers; guide layers draw only in their own
             // comp), and the ones they read.
             let any_solo = !rules.solo_off && comp.any_solo();
-            let mut counted: Vec<bool> =
-                candidates.iter().map(|l| l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (rules.guides || !l.switches.guide)).collect();
+            let mut counted: Vec<bool> = candidates
+                .iter()
+                .map(|l| comp.layer_has_video(l) && !l.environment && (!any_solo || comp.effective_solo(l)) && (rules.guides || !l.switches.guide))
+                .collect();
             loop {
                 let read: Vec<_> = candidates
                     .iter()

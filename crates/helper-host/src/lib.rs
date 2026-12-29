@@ -27,7 +27,9 @@
 
 pub mod blocklist;
 pub mod client;
+pub mod editor_session;
 pub mod frames;
+mod process;
 pub mod protocol;
 pub mod serve;
 pub mod video;
@@ -35,6 +37,9 @@ pub mod video;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use effectcraft_effects::plugin::{
+    PluginProgress, clear_plugin_progress, has_active_progress, plugin_progress, set_plugin_progress, set_progress_wake, thread_has_active_progress,
+};
 use effectcraft_effects::plugin::{plugin, register_plugin};
 use serde_json::{Value, json};
 
@@ -229,6 +234,15 @@ pub fn list() -> Value {
         })
         .collect();
     json!({"helpers": helpers, "blocked": blocklist::blocked()})
+}
+
+/// Clear progress and notify every running helper that effect instance `instance` was removed.
+pub fn destroy_instance(instance: u64) {
+    clear_plugin_progress(instance);
+    let list: Vec<Arc<Helper>> = lock(helpers()).clone();
+    for h in list {
+        h.destroy(instance);
+    }
 }
 
 /// Stop every helper process (they start again when needed). Called when the app quits;

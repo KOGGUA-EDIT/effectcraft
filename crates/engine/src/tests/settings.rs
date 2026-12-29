@@ -1826,3 +1826,22 @@ fn panel_gradients_defaults_on_and_round_trips() {
     let reloaded = Prefs::from_json(&p.to_json());
     assert!(!reloaded.appearance.panel_gradients);
 }
+
+#[test]
+fn tree_guide_brightness_defaults_zero_and_round_trips() {
+    let mut p = Prefs::default();
+    assert_eq!(p.appearance.tree_guide_brightness, 0.0);
+    assert_eq!(p.get("appearance.treeGuideBrightness").unwrap(), serde_json::json!(0.0));
+
+    p.set("appearance.treeGuideBrightness", serde_json::json!(0.4)).unwrap();
+    assert_eq!(p.appearance.tree_guide_brightness, 0.4);
+    assert_eq!(p.get("appearance.treeGuideBrightness").unwrap(), serde_json::json!(0.4));
+
+    let reloaded = Prefs::from_json(&p.to_json());
+    assert_eq!(reloaded.appearance.tree_guide_brightness, 0.4);
+
+    p.set("appearance.treeGuideBrightness", serde_json::json!(5.0)).unwrap();
+    assert_eq!(p.appearance.tree_guide_brightness, 1.0);
+    p.set("appearance.treeGuideBrightness", serde_json::json!(-5.0)).unwrap();
+    assert_eq!(p.appearance.tree_guide_brightness, -1.0);
+}

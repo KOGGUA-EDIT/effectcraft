@@ -70,11 +70,16 @@ fn nested_groups_keep_indentation_value_alignment_and_effect_gaps_at_fixed_compa
     h.run_steps(4);
     let rect = |h: &Harness<'_, EffectcraftApp>, id: String| h.state().auto.find(&id).unwrap_or_else(|| panic!("no {id}")).rect;
     let name_x = |kind: &str, uid| rect(&h, format!("effectControls.{kind}.{uid}.name"))[0];
+    let twirl_x = |kind: &str, uid| rect(&h, format!("effectControls.{kind}.{uid}.twirl"))[0];
     assert!(name_x("effect", fx) < name_x("group", basic_id));
     assert_eq!(name_x("prop", root), name_x("group", basic_id), "siblings align even when their icons differ");
     assert!(name_x("group", basic_id) < name_x("group", white_id));
     assert!(name_x("group", white_id) < name_x("prop", temp));
     assert_eq!(name_x("prop", temp), name_x("prop", tint));
+    assert!(twirl_x("effect", fx) < twirl_x("group", basic_id));
+    assert!(twirl_x("group", basic_id) < twirl_x("group", white_id));
+    assert!(twirl_x("group", white_id) < twirl_x("prop", temp));
+    assert!(rect(&h, format!("effectControls.group.{white_id}.twirl"))[0] < rect(&h, format!("effectControls.prop.{temp}.stopwatch"))[0]);
     assert_eq!(rect(&h, format!("effectControls.prop.{temp}.value"))[0], rect(&h, format!("effectControls.prop.{sat}.value"))[0]);
     let row = rect(&h, format!("effectControls.row.{temp}"));
     assert_eq!(rect(&h, format!("effectControls.row.{tint}"))[1], row[1] + 20.0);
@@ -101,4 +106,65 @@ fn nested_groups_keep_indentation_value_alignment_and_effect_gaps_at_fixed_compa
     assert!(tl_x("group", fx) < tl_x("group", basic_id));
     assert!(tl_x("group", basic_id) < tl_x("group", white_id));
     assert!(tl_x("group", white_id) < tl_x("prop", temp));
+}
+
+#[test]
+fn grouped_plugin_params_twirl_in_effect_controls_and_hide_hidden_only_groups() {
+    use effectcraft_engine::effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    struct P(PluginManifest);
+    impl EffectPlugin for P {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let m = PluginManifest {
+        api: 2,
+        id: "org.test.ui.grouped-plugin-twirl".into(),
+        name: "Grouped Plugin".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        overlay: false,
+        margin: 0,
+        cache: Default::default(),
+        params: serde_json::from_value(json!([
+            {"id": "feather", "name": "Feather", "group": "边缘精修", "type": "slider", "default": 2.0, "min": 0.0, "max": 20.0},
+            {"id": "secret", "name": "Secret", "group": "内部状态", "type": "hidden", "default": "x"}
+        ]))
+        .unwrap(),
+    };
+    let _ = register_plugin(std::sync::Arc::new(P(m)));
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width":64,"height":36,"duration":1})).unwrap();
+    s.execute("layer.newSolid", json!({"name":"Plate","color":"#406080"})).unwrap();
+    let fx = s.execute("effect.apply", json!({"effect":"org.test.ui.grouped-plugin-twirl"})).unwrap()["effects"][0].as_u64().unwrap();
+    let g = s.active_comp().unwrap().layers[0].props.find_group(fx).unwrap();
+    let edge = g.sub("边缘精修").unwrap();
+    let secret = g.sub("内部状态").unwrap();
+    let feather = edge.get("feather").unwrap().uid;
+    let (edge_uid, secret_uid) = (edge.uid, secret.uid);
+    let mut a = EffectcraftApp::new(s);
+    a.show_panel(PanelKind::EffectControls);
+    a.ui.timeline.search = "Feather".into();
+    let mut h = Harness::builder().with_size(vec2(1200.0, 900.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.run_steps(4);
+    assert!(h.state().auto.find(&format!("effectControls.group.{edge_uid}.name")).is_some());
+    assert!(h.state().auto.find(&format!("effectControls.row.{feather}")).is_some());
+    assert!(h.state().auto.find(&format!("effectControls.group.{secret_uid}.name")).is_none(), "hidden-only plug-in group stays hidden");
+    assert!(h.state().auto.find(&format!("timeline.group.{edge_uid}.name")).is_some(), "timeline shows the nested plug-in group too");
+    let rect = |h: &Harness<'_, EffectcraftApp>, id: String| h.state().auto.find(&id).unwrap_or_else(|| panic!("no {id}")).rect;
+    let name_x = |kind: &str, uid| rect(&h, format!("effectControls.{kind}.{uid}.name"))[0];
+    let twirl_x = |kind: &str, uid| rect(&h, format!("effectControls.{kind}.{uid}.twirl"))[0];
+    assert!(twirl_x("effect", fx) < twirl_x("group", edge_uid));
+    assert!(twirl_x("group", edge_uid) < twirl_x("prop", feather));
+    assert!(name_x("effect", fx) < name_x("group", edge_uid));
+    assert!(name_x("group", edge_uid) < name_x("prop", feather));
+    click(&mut h, &format!("effectControls.group.{edge_uid}.twirl"));
+    assert!(h.state().auto.find(&format!("effectControls.row.{feather}")).is_none());
+    click(&mut h, &format!("effectControls.group.{edge_uid}.twirl"));
+    assert!(h.state().auto.find(&format!("effectControls.row.{feather}")).is_some());
 }

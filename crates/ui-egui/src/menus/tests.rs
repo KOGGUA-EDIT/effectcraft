@@ -1481,3 +1481,36 @@ fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
     invoke(&mut app, &ctx, &id, params).unwrap();
     assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }
+
+#[test]
+fn i18n_commands_export_template_validate_lang_and_reload_packs() {
+    use effectcraft_engine::config::ConfigStore as _;
+    let ctx = egui::Context::default();
+    let config = std::sync::Arc::new(effectcraft_engine::config::MemoryConfig::default());
+    let mut session = effectcraft_engine::Session::default();
+    session.config = Some(config.clone());
+    session.prefs.general.language = "zh-hans".into();
+    let mut app = EffectcraftApp::new(session);
+
+    let err = invoke(&mut app, &ctx, "i18n.exportTemplate", json!({"language": "../evil", "toConfig": true})).unwrap_err();
+    assert!(err.contains("invalid language code"), "{err}");
+
+    let res = invoke(&mut app, &ctx, "i18n.exportTemplate", json!({"toConfig": true})).unwrap();
+    assert_eq!(res["language"], "zh-hans");
+    assert_eq!(res["configKey"], "Translations/zh-hans.json");
+    assert!(config.read("Translations/zh-hans.json").is_some());
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("zh-hans.json");
+    let res = invoke(&mut app, &ctx, "i18n.exportTemplate", json!({"language": "zh-hans", "path": dest})).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&dest).unwrap()).unwrap();
+    assert_eq!(res["language"], "zh-hans");
+    assert!(written.get("ui").and_then(serde_json::Value::as_object).is_some_and(|m| !m.is_empty()));
+    assert!(written.get("effectParams").and_then(serde_json::Value::as_object).is_some_and(|m| !m.is_empty()));
+
+    let res = invoke(&mut app, &ctx, "i18n.reloadPacks", json!({})).unwrap();
+    assert_eq!(res["language"], "zh-hans");
+    assert_eq!(app.styled_language, "", "reload invalidates styled_language so fonts re-probe");
+    crate::i18n::external::clear_cache();
+    crate::i18n::effect_params::clear_active_pack();
+}

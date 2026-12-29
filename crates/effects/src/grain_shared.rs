@@ -351,7 +351,9 @@ mod tests {
         fn walk(g: &PropGroup, depth: usize, out: &mut Vec<String>) {
             for c in &g.children {
                 match c {
-                    Node::Prop(p) if !matches!(p.ui, ParamUi::Hidden) => out.push(format!("{}{}", "  ".repeat(depth), p.name)),
+                    Node::Prop(p) if !matches!(p.ui, ParamUi::Hidden) && p.match_id != crate::EFFECT_OPACITY => {
+                        out.push(format!("{}{}", "  ".repeat(depth), p.name));
+                    }
                     Node::Prop(_) => {}
                     Node::Group(sg) => {
                         out.push(format!("{}{}/", "  ".repeat(depth), sg.name));

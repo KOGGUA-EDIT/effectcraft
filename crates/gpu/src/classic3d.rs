@@ -89,7 +89,7 @@ fn light_kind(k: LightKind) -> u32 {
     match k {
         LightKind::Ambient | LightKind::Environment => 0,
         LightKind::Parallel => 1,
-        LightKind::Point => 2,
+        LightKind::Point | LightKind::Area => 2,
         LightKind::Spot => 3,
     }
 }

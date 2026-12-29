@@ -46,6 +46,7 @@ bytemuck = { workspace = true }
 # Floating panels open in OS windows of their own on desktop; the web keeps them in the page.
 craft-ui = { workspace = true }
 craft-update = { workspace = true }
+effectcraft-helper-host = { workspace = true }
 # Waits for the display pass's error scopes (immediately ready on native wgpu).
 pollster = { workspace = true }
 sys-locale = { workspace = true }

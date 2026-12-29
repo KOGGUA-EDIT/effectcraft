@@ -123,11 +123,19 @@ pub(crate) struct Translations {
 
 struct Cached {
     language: &'static str,
+    hash: Option<u64>,
     pack: Arc<ExternalPack>,
 }
 
 thread_local! {
     static ACTIVE_PACK: RefCell<Option<(&'static str, Arc<ExternalPack>)>> = const { RefCell::new(None) };
+}
+
+fn hash_bytes(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 impl Translations {
@@ -137,16 +145,56 @@ impl Translations {
         set_active_pack(language, pack);
     }
 
+    /// Drop the cached pack so the next sync re-reads and re-parses from disk.
+    pub(crate) fn clear_cache(&self) {
+        self.cache.borrow_mut().take();
+    }
+
     /// The parsed pack for `language`, or an empty pack when missing or invalid.
     pub(crate) fn for_language(&self, language: &'static str, config: Option<&dyn ConfigStore>) -> Arc<ExternalPack> {
-        let mut cache = self.cache.borrow_mut();
-        if let Some(cached) = cache.as_ref()
-            && cached.language == language
+        let Some(config) = config else {
+            let empty = Arc::new(ExternalPack::default());
+            *self.cache.borrow_mut() = Some(Cached { language, hash: None, pack: Arc::clone(&empty) });
+            return empty;
+        };
+        let name = format!("Plug-ins/translations/{language}.json");
+        let text = match config.read_bounded(&name, MAX_PACK_BYTES) {
+            Ok(Some(text)) => Some(text),
+            Ok(None) => None,
+            Err(error) => {
+                log::warn!("could not read plug-in translation pack {name}: {error}");
+                let mut cache = self.cache.borrow_mut();
+                if let Some(cached) = cache.as_ref()
+                    && cached.language == language
+                {
+                    return Arc::clone(&cached.pack);
+                }
+                let empty = Arc::new(ExternalPack::default());
+                *cache = Some(Cached { language, hash: None, pack: Arc::clone(&empty) });
+                return empty;
+            }
+        };
+        let hash = text.as_deref().map(hash_bytes);
         {
-            return Arc::clone(&cached.pack);
+            let cache = self.cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.language == language
+                && cached.hash == hash
+            {
+                return Arc::clone(&cached.pack);
+            }
         }
-        let pack = load(language, config);
-        *cache = Some(Cached { language, pack: Arc::clone(&pack) });
+        let pack = match text {
+            Some(text) => match ExternalPack::parse(&text) {
+                Some(pack) => Arc::new(pack),
+                None => {
+                    log::warn!("plug-in translation pack {name} is not a valid JSON translation object");
+                    Arc::new(ExternalPack::default())
+                }
+            },
+            None => Arc::new(ExternalPack::default()),
+        };
+        *self.cache.borrow_mut() = Some(Cached { language, hash, pack: Arc::clone(&pack) });
         pack
     }
 }
@@ -162,28 +210,6 @@ pub(crate) fn clear_active_pack() {
 
 fn active_pack(language: &str) -> Option<Arc<ExternalPack>> {
     ACTIVE_PACK.with(|slot| slot.borrow().as_ref().filter(|(lang, _)| *lang == language).map(|(_, p)| Arc::clone(p)))
-}
-
-fn load(language: &str, config: Option<&dyn ConfigStore>) -> Arc<ExternalPack> {
-    let Some(config) = config else {
-        return Arc::new(ExternalPack::default());
-    };
-    let name = format!("Plug-ins/translations/{language}.json");
-    let text = match config.read_bounded(&name, MAX_PACK_BYTES) {
-        Ok(Some(text)) => text,
-        Ok(None) => return Arc::new(ExternalPack::default()),
-        Err(error) => {
-            log::warn!("could not read plug-in translation pack {name}: {error}");
-            return Arc::new(ExternalPack::default());
-        }
-    };
-    match ExternalPack::parse(&text) {
-        Some(pack) => Arc::new(pack),
-        None => {
-            log::warn!("plug-in translation pack {name} is not a valid JSON translation object");
-            Arc::new(ExternalPack::default())
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -228,6 +254,9 @@ pub(super) fn characters(language: &str) -> Vec<char> {
                 out.extend(zh.chars());
             }
             for (_, zh, _, _) in EN_MODIFIERS {
+                out.extend(zh.chars());
+            }
+            for (_, zh) in super::effect_params_builtin::BUILTIN_ZH_HANS {
                 out.extend(zh.chars());
             }
         }
@@ -285,6 +314,9 @@ pub(crate) fn translate_with<'a>(lang: &str, effect_id: Option<&str>, raw: &'a s
             && !p.is_empty()
             && let Some(hit) = p.lookup_exact_or_norm(effect_id, base, &base_norm)
         {
+            return Cow::Owned(format!("{hit}{suffix}"));
+        }
+        if let Some(hit) = super::external::lookup_effect_param(base) {
             return Cow::Owned(format!("{hit}{suffix}"));
         }
         if let Some(hit) = lookup_builtin(lang, base, &base_norm) {
@@ -378,7 +410,7 @@ fn is_preservable_tail(tail: &str) -> bool {
 
 /// Direct lookup in the built-in glossary tables for `lang`.
 pub(crate) fn builtin_glossary_pairs(lang: &str) -> Vec<(&'static str, &'static str)> {
-    COMMON_TERMS
+    let mut out: Vec<(&'static str, &'static str)> = COMMON_TERMS
         .iter()
         .map(|&(en, zh, tw, ja)| {
             let val = match lang {
@@ -389,7 +421,16 @@ pub(crate) fn builtin_glossary_pairs(lang: &str) -> Vec<(&'static str, &'static 
             };
             (en, val)
         })
-        .collect()
+        .collect();
+    if lang == "zh-hans" {
+        let mut seen: std::collections::HashSet<&'static str> = out.iter().map(|(en, _)| *en).collect();
+        for &(en, zh) in super::effect_params_builtin::BUILTIN_ZH_HANS {
+            if seen.insert(en) {
+                out.push((en, zh));
+            }
+        }
+    }
+    out
 }
 
 fn lookup_builtin(lang: &str, raw: &str, norm: &str) -> Option<&'static str> {
@@ -404,13 +445,18 @@ fn lookup_builtin(lang: &str, raw: &str, norm: &str) -> Option<&'static str> {
             if contains_cjk(raw) || !contains_ascii_alpha(raw) {
                 return None;
             }
-            let (zh, tw, ja) = en_to_locale_index().get(norm).copied()?;
-            match lang {
-                "zh-hans" => Some(zh),
-                "zh-hant" => Some(tw),
-                "ja" => Some(ja),
-                _ => None,
+            if let Some(&(zh, tw, ja)) = en_to_locale_index().get(norm) {
+                return match lang {
+                    "zh-hans" => Some(zh),
+                    "zh-hant" => Some(tw),
+                    "ja" => Some(ja),
+                    _ => None,
+                };
             }
+            if lang == "zh-hans" {
+                return en_to_zh_hans_builtin_index().get(norm).copied();
+            }
+            None
         }
         _ => None,
     }
@@ -425,14 +471,21 @@ fn compose_compound(lang: &str, raw: &str, norm: &str) -> Option<String> {
             }
             let (first, rest) = norm.split_once(' ')?;
             let (m_zh, m_tw, m_ja) = en_modifiers_index().get(first).copied()?;
-            let (h_zh, h_tw, h_ja) = en_to_locale_index().get(rest).copied()?;
-            let (m, h) = match lang {
-                "zh-hans" => (m_zh, h_zh),
-                "zh-hant" => (m_tw, h_tw),
-                "ja" => (m_ja, h_ja),
-                _ => return None,
-            };
-            Some(format!("{m}{h}"))
+            if let Some(&(h_zh, h_tw, h_ja)) = en_to_locale_index().get(rest) {
+                let (m, h) = match lang {
+                    "zh-hans" => (m_zh, h_zh),
+                    "zh-hant" => (m_tw, h_tw),
+                    "ja" => (m_ja, h_ja),
+                    _ => return None,
+                };
+                return Some(format!("{m}{h}"));
+            }
+            if lang == "zh-hans"
+                && let Some(&h_zh) = en_to_zh_hans_builtin_index().get(rest)
+            {
+                return Some(format!("{m_zh}{h_zh}"));
+            }
+            None
         }
         "en" => {
             if !contains_cjk(raw) {
@@ -465,6 +518,17 @@ fn en_to_locale_index() -> &'static HashMap<String, (&'static str, &'static str,
     })
 }
 
+fn en_to_zh_hans_builtin_index() -> &'static HashMap<String, &'static str> {
+    static IDX: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let mut m = HashMap::with_capacity(super::effect_params_builtin::BUILTIN_ZH_HANS.len());
+        for &(en, zh) in super::effect_params_builtin::BUILTIN_ZH_HANS {
+            m.entry(normalize(en)).or_insert(zh);
+        }
+        m
+    })
+}
+
 fn en_modifiers_index() -> &'static HashMap<String, (&'static str, &'static str, &'static str)> {
     static IDX: OnceLock<HashMap<String, (&'static str, &'static str, &'static str)>> = OnceLock::new();
     IDX.get_or_init(|| {
@@ -479,7 +543,7 @@ fn en_modifiers_index() -> &'static HashMap<String, (&'static str, &'static str,
 fn zh_to_en_index() -> &'static HashMap<String, &'static str> {
     static IDX: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     IDX.get_or_init(|| {
-        let mut m = HashMap::with_capacity(COMMON_TERMS.len() * 2 + ZH_ALIASES.len());
+        let mut m = HashMap::with_capacity(COMMON_TERMS.len() * 2 + ZH_ALIASES.len() + super::effect_params_builtin::BUILTIN_ZH_HANS.len());
         // Explicit aliases go first so canonical English choices win when multiple English words
         // share a Chinese translation (e.g. "强度" -> "Strength", "颜色" -> "Color").
         for &(zh, en) in ZH_ALIASES {
@@ -488,6 +552,9 @@ fn zh_to_en_index() -> &'static HashMap<String, &'static str> {
         for &(en, zh, tw, _) in COMMON_TERMS {
             m.entry(normalize(zh)).or_insert(en);
             m.entry(normalize(tw)).or_insert(en);
+        }
+        for &(en, zh) in super::effect_params_builtin::BUILTIN_ZH_HANS {
+            m.entry(normalize(zh)).or_insert(en);
         }
         m
     })
@@ -1087,6 +1154,7 @@ const ZH_ALIASES: &[(&str, &str)] = &[
     ("前景色", "Foreground Color"),
     ("蒙版", "Mask"),
     ("遮罩", "Mask"),
+    ("遮罩羽化", "Mask Feather"),
     ("反转蒙版", "Invert Mask"),
     ("蒙版扩展", "Mask Expansion"),
     ("弯折", "Bend"),
@@ -1246,5 +1314,138 @@ mod tests {
             assert_eq!(translate_with("zh-hans", None, raw, None), expected, "{raw}");
             assert_eq!(translate_with("en", None, raw, None), raw, "{raw} in en");
         }
+    }
+
+    #[test]
+    fn reloads_pack_when_file_content_changes() {
+        let config = MemoryConfig::default();
+        config.write("Plug-ins/translations/zh-hans.json", r#"{"Custom Knob":"旧译文"}"#).unwrap();
+        let store = Translations::default();
+        let first = store.for_language("zh-hans", Some(&config));
+        assert_eq!(translate_with("zh-hans", None, "Custom Knob", Some(&first)), "旧译文");
+
+        config.write("Plug-ins/translations/zh-hans.json", r#"{"Custom Knob":"新译文"}"#).unwrap();
+        let second = store.for_language("zh-hans", Some(&config));
+        assert_eq!(translate_with("zh-hans", None, "Custom Knob", Some(&second)), "新译文");
+
+        config.remove("Plug-ins/translations/zh-hans.json").unwrap();
+        let removed = store.for_language("zh-hans", Some(&config));
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn every_builtin_effect_string_is_translated_in_zh_hans() {
+        use effectcraft_engine::project::build::Ids;
+        use effectcraft_engine::project::{Node, ParamUi, PropGroup};
+        use std::collections::BTreeSet;
+
+        /// Technical acronyms, color-space IDs, axis orders, and math formulas intentionally kept
+        /// verbatim in Simplified Chinese.
+        const VERBATIM: &[&str] = &[
+            "1x",
+            "2x",
+            "3x",
+            "4x",
+            "ACES2065-1",
+            "ACEScct",
+            "ACEScg",
+            "ARGB",
+            "ASC CDL v1.2",
+            "Alpha",
+            "Alpha 1",
+            "Alpha 2",
+            "CCC ID",
+            "CIE-XYZ-D65",
+            "CryptoAsset",
+            "CryptoMaterial",
+            "CryptoObject",
+            "Display P3",
+            "FOV",
+            "H",
+            "HDTV (Rec. 709)",
+            "HLS",
+            "ID",
+            "L",
+            "LUT",
+            "Lab",
+            "NTSC",
+            "PAL",
+            "RGB",
+            "RGBA",
+            "Rec. 2020",
+            "Rec.1886 Rec.709",
+            "Rec.2100-PQ",
+            "S",
+            "SMPTE HH:MM:SS:FF",
+            "UnMult",
+            "X",
+            "X, Y, Z",
+            "X, Z, Y",
+            "XY",
+            "XYZ",
+            "XZ",
+            "XZY",
+            "Y",
+            "Y, X, Z",
+            "Y, Z, X",
+            "YIQ",
+            "YUV",
+            "YXZ",
+            "YZ",
+            "YZX",
+            "Z",
+            "Z, X, Y",
+            "Z, Y, X",
+            "ZXY",
+            "ZYX",
+            "sRGB",
+            "sRGB IEC61966-2.1",
+            "z = z^2 + c",
+            "z = z^3 + c",
+            "z = z^4 + c",
+        ];
+
+        fn walk(g: &PropGroup, all: &mut BTreeSet<String>, is_root: bool) {
+            if !is_root && !g.name.is_empty() {
+                all.insert(g.name.clone());
+            }
+            for c in &g.children {
+                match c {
+                    Node::Prop(pr) => {
+                        if matches!(pr.ui, ParamUi::Hidden) {
+                            continue;
+                        }
+                        if !pr.name.is_empty() {
+                            all.insert(pr.name.clone());
+                        }
+                        if let ParamUi::Popup { options } = &pr.ui {
+                            for o in options {
+                                if !o.is_empty() {
+                                    all.insert(o.clone());
+                                }
+                            }
+                        }
+                    }
+                    Node::Group(sg) => walk(sg, all, false),
+                }
+            }
+        }
+
+        let mut all = BTreeSet::new();
+        for &opt in &effectcraft_engine::effects::LAYER_SOURCE_OPTIONS {
+            all.insert(opt.to_string());
+        }
+        let mut next_id = 1u64;
+        let mut ids = Ids(&mut next_id);
+        for spec in effectcraft_engine::effects::registry() {
+            let g = effectcraft_engine::effects::instantiate(spec, &mut ids, spec.name, [1920.0, 1080.0]);
+            walk(&g, &mut all, true);
+        }
+        let verbatim: BTreeSet<&str> = VERBATIM.iter().copied().collect();
+        let untranslated: Vec<String> = all
+            .into_iter()
+            .filter(|s| contains_ascii_alpha(s) && !verbatim.contains(s.as_str()) && translate_with("zh-hans", None, s, None).as_ref() == s.as_str())
+            .collect();
+        assert!(untranslated.is_empty(), "untranslated built-in effect strings ({}): {untranslated:#?}", untranslated.len());
     }
 }

@@ -48,19 +48,22 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let len = 60.0 / zoom;
     let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
     let axes = [
-        (vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
-        (vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
-        (vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
+        (vec3(1.0, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
+        (vec3(0.0, 1.0, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
+        (vec3(0.0, 0.0, 1.0), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
     ];
     axes.into_iter()
-        .filter_map(|(axis, color, name)| {
-            let [o, e] = project_segment(&pc, a3, a3 + axis)?;
+        .filter_map(|(unit_axis, color, name)| {
+            let world_axis = w.apply_vec(unit_axis);
+            let axis_len = world_axis.length().max(1e-9);
+            let local_step = unit_axis * (len / axis_len);
+            let [o, e] = project_segment(&pc, a3, a3 + local_step)?;
             let mut s = [e[0] - o[0], e[1] - o[1]];
             if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
                 let k = 24.0 / zoom;
                 s = [k, -k];
             }
-            let dir = pinv.apply_vec(w.apply_vec(axis));
+            let dir = pinv.apply_vec(world_axis * (len / axis_len));
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
             Some(Arrow { name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
         })
@@ -194,7 +197,30 @@ pub(super) fn draw_rigs(
                 app.auto.add(&format!("{prefix}light.{}", l.id.0), Rect::from_center_size(s, vec2(16.0, 16.0)), &l.name);
             }
             let point = poi(l);
-            if matches!(kind, LightKind::Spot | LightKind::Parallel) {
+            if kind == LightKind::Area {
+                let g = l.props.sub("lightOptions");
+                let shape = g.and_then(|g| g.get("shape")).map(|p| ectx.value(l, p).as_enum()).unwrap_or(0);
+                let hw = g.and_then(|g| g.get("size")).map(|p| ectx.value(l, p).as_f64()).unwrap_or(200.0).max(1.0) * 0.5;
+                let hh =
+                    if matches!(shape, 0 | 3) { g.and_then(|g| g.get("sizeY")).map(|p| ectx.value(l, p).as_f64()).unwrap_or(200.0).max(1.0) * 0.5 } else { hw };
+                let right = down.cross(fwd).normalize();
+                if matches!(shape, 2 | 3) {
+                    let segs = 20;
+                    for i in 0..segs {
+                        let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
+                        let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+                        let p0 = eye + right * (a0.cos() * hw) + down * (a0.sin() * hh);
+                        let p1 = eye + right * (a1.cos() * hw) + down * (a1.sin() * hh);
+                        seg(p0, p1, stroke);
+                    }
+                } else {
+                    let corners = [eye - right * hw - down * hh, eye + right * hw - down * hh, eye + right * hw + down * hh, eye - right * hw + down * hh];
+                    for i in 0..4 {
+                        seg(corners[i], corners[(i + 1) % 4], stroke);
+                    }
+                }
+            }
+            if matches!(kind, LightKind::Spot | LightKind::Parallel | LightKind::Area) {
                 let target = point.unwrap_or(eye + fwd * 300.0);
                 seg(eye, target, Stroke::new(1.0, col.gamma_multiply(0.7)));
                 if let Some(q) = proj(target) {

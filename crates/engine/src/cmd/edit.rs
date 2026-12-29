@@ -26,6 +26,7 @@ fn has_clip(s: &Session) -> std::result::Result<(), String> {
         && s.state.effect_clipboard.is_empty()
         && s.state.contents_clipboard.is_empty()
         && s.state.mask_clipboard.is_empty()
+        && s.state.style_clipboard.is_empty()
         && s.state.link_clipboard.is_none()
         && s.state.value_clipboard.is_empty()
     {
@@ -192,6 +193,9 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         let mut map = vec![];
         for id in &ids {
             let Some(i) = comp.layers.iter().position(|l| l.id == *id) else { continue };
+            if comp.layers[i].source.is_blender_settings() {
+                continue;
+            }
             let mut l = comp.layers[i].clone();
             reid(&mut l, &mut next);
             l.name = comp.unique_layer_name(&l.name);
@@ -238,6 +242,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete_layers(s: &mut Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> Result<Value> {
     let ids = super::unlocked(s, cid, ids, cmd)?;
+    let ids: Vec<LayerId> = {
+        let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
+        let only_settings = !ids.is_empty() && ids.iter().all(|id| comp.layer(*id).is_some_and(|l| l.source.is_blender_settings()));
+        if only_settings {
+            return Err(super::bad(cmd, "Blender Settings layer is managed by the Blender 3D renderer and cannot be deleted"));
+        }
+        ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| !l.source.is_blender_settings())).collect()
+    };
     clear_layers(s, cid, &ids)?;
     // A removed layer may have been the edited one: end that session before another command
     // can reuse it. Undo restores a layer as a new editor, never by reviving the old IME session.
@@ -350,6 +362,7 @@ fn clear_clipboards(s: &mut Session) {
     s.state.effect_clipboard_cleared_layer_references = 0;
     s.state.contents_clipboard.clear();
     s.state.mask_clipboard.clear();
+    s.state.style_clipboard.clear();
     s.state.link_clipboard = None;
     s.state.value_clipboard.clear();
     s.state.keyframe_text = None;
@@ -397,6 +410,14 @@ fn capture_selection(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
         let r = s.execute("effect.copy", json!({}))?;
         return Ok((Copied::Rows("effects", effects), r));
     }
+    // Layer Styles group or one style selected → copy those styles, not the layer (#1877).
+    if !named {
+        let styles = super::styles::selected_styles(s);
+        if !styles.is_empty() {
+            let r = s.execute("layer.style.copy", json!({}))?;
+            return Ok((Copied::Rows("styles", styles), r));
+        }
+    }
     // Masks selected → copy them (not their layer), for Paste onto other layers (#2091), unless
     // a layer is named explicitly.
     if !named {
@@ -426,9 +447,13 @@ fn capture_selection(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
     for id in &ids {
         if !layers.iter().any(|l| l.id == *id)
             && let Some(l) = comp.layer(*id)
+            && !l.source.is_blender_settings()
         {
             layers.push(l.clone());
         }
+    }
+    if layers.is_empty() && !ids.is_empty() {
+        return Err(super::bad("edit.copy", "Blender Settings layer cannot be copied or cut"));
     }
     clear_clipboards(s);
     s.state.clipboard = layers;
@@ -679,7 +704,7 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         Copied::Rows(kind, rows) => super::prop_groups::cut_rows(s, kind, &rows),
         Copied::Layers(cid, ids) if cuts_layers => delete_layers(s, cid, ids, "edit.cut"),
         Copied::Text | Copied::Properties | Copied::Keys | Copied::Layers(..) => {
-            Err(super::bad("edit.cut", "copied; only layers, effects, masks and shape items can be cut"))
+            Err(super::bad("edit.cut", "copied; only layers, effects, layer styles, masks and shape items can be cut"))
         }
     }
 }
@@ -706,6 +731,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !s.state.effect_clipboard.is_empty() {
         return s.execute("effect.paste", p.clone());
+    }
+    if !s.state.style_clipboard.is_empty() {
+        return s.execute("layer.style.paste", p.clone());
     }
     if !s.state.contents_clipboard.is_empty() {
         return super::prop_groups::paste_contents(s, p);
@@ -973,6 +1001,7 @@ fn purge_caches(s: &mut Session, p: &Value) -> Result<Value> {
         s.layer_cache.clear();
         s.footage.purge();
         effectcraft_effects::roto::purge();
+        effectcraft_effects::plugin_cache::purge();
     }
     // The viewers' RAM preview goes with the memory purges (and the 3D one, whose renders it
     // holds); purging the disk cache or the snapshot leaves it.
@@ -1114,7 +1143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut",
             ["Edit"],
             Some("Cmd+X"),
-            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            "{layers?} (layers in selection order; keyframes, effects, layer styles or shape items when they are selected)",
             layers_or_keys,
             cut
         ),
@@ -1123,7 +1152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy",
             ["Edit"],
             Some("Cmd+C"),
-            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            "{layers?} (layers in selection order; keyframes, effects, layer styles or shape items when they are selected)",
             layers_or_keys,
             copy
         ),
@@ -1151,7 +1180,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
+            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, layer styles, shape items into the selected shape layers, or property links / expressions)",
             has_clip,
             paste
         ),

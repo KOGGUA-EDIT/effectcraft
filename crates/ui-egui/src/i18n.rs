@@ -7,6 +7,8 @@ use crate::EffectcraftApp;
 
 /// Display-time translations for effect & plug-in parameters, groups and popups.
 pub(crate) mod effect_params;
+/// Comprehensive Simplified Chinese glossary for built-in effect parameters and VFX plug-ins.
+mod effect_params_builtin;
 /// Effect names, keyed by effect id (#821).
 pub(crate) mod effects;
 /// User-editable external UI language packs (`<settings>/Translations/<lang>.json`).
@@ -296,6 +298,9 @@ const REVEAL_FINDER: &[(&str, &str, &str)] = &[
 ];
 
 pub(crate) fn label<'a>(app: &EffectcraftApp, command: &str, source: &'a str) -> &'a str {
+    if let Some(hit) = external::lookup_menu(command, source) {
+        return hit;
+    }
     let language = language(app);
     // The engine names the platform's file manager before the catalog sees the label, so on
     // Windows and Linux the source is no longer "Finder" and the catalog's row misses. Every
@@ -414,6 +419,9 @@ pub(crate) fn context_item(command: &str, params: &serde_json::Value, source: &s
     }
     let ascii = source.strip_suffix('…').map(|s| format!("{s}..."));
     let key = ascii.as_deref().unwrap_or(source);
+    if let Some(hit) = external::lookup_menu(command, key) {
+        return hit.to_string();
+    }
     menu_catalog(ui::current())
         .and_then(|catalog| catalog.iter().find(|(id, en, _)| *id == command && *en == key))
         .map_or_else(|| tr(source).to_string(), |(_, _, translated)| (*translated).to_string())
@@ -718,6 +726,7 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("layer.newNull", "Null Object", "空对象"),
     ("layer.newShape", "Shape Layer", "形状图层"),
     ("layer.newAdjustment", "Adjustment Layer", "调整图层"),
+    ("layer.newGroup", "Group Folder", "组文件夹"),
     ("layer.newContentAwareFill", "Content-Aware Fill Layer...", "内容识别填充图层..."),
     ("layer.newPrimitive", "3D Primitive...", "3D 基本体..."),
     ("layer.new3dPrimitive", "Cube", "立方体"),
@@ -928,6 +937,8 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("material.reset", "Reset Material", "重置材质"),
     ("material.duplicateAssign", "Duplicate and Assign Material", "复制并指定材质"),
     ("layer.autoTrace", "Auto-trace...", "自动追踪..."),
+    ("layer.group", "Group Layers", "图层编组"),
+    ("layer.ungroup", "Ungroup Layers", "取消编组"),
     ("layer.precompose", "Pre-compose...", "预合成..."),
     ("layer.sceneEditDetection", "Scene Edit Detection...", "场景编辑检测..."),
     ("", "Effect", "效果"),
@@ -2005,6 +2016,7 @@ const TRADITIONAL_CHINESE: &[(&str, &str, &str)] = &[
     ("layer.newNull", "Null Object", "空物件"),
     ("layer.newShape", "Shape Layer", "形狀圖層"),
     ("layer.newAdjustment", "Adjustment Layer", "調整圖層"),
+    ("layer.newGroup", "Group Folder", "組資料夾"),
     ("layer.newContentAwareFill", "Content-Aware Fill Layer...", "內容感知填滿圖層..."),
     ("layer.newPrimitive", "3D Primitive...", "3D 基本體..."),
     ("layer.new3dPrimitive", "Cube", "立方體"),
@@ -2215,6 +2227,8 @@ const TRADITIONAL_CHINESE: &[(&str, &str, &str)] = &[
     ("material.reset", "Reset Material", "重設材質"),
     ("material.duplicateAssign", "Duplicate and Assign Material", "重製並指定材質"),
     ("layer.autoTrace", "Auto-trace...", "自動追蹤..."),
+    ("layer.group", "Group Layers", "圖層編組"),
+    ("layer.ungroup", "Ungroup Layers", "取消編組"),
     ("layer.precompose", "Pre-compose...", "預先合成..."),
     ("layer.sceneEditDetection", "Scene Edit Detection...", "場景編輯偵測..."),
     ("", "Effect", "效果"),

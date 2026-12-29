@@ -9,7 +9,7 @@
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
 use effectcraft_engine::project::{
-    Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MatteKind, Node, ParamUi, Project, PropGroup, Property,
+    Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MatteKind, Node, ParamUi, Project, PropGroup, Property, effect_masks,
 };
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
@@ -56,6 +56,29 @@ const WAVE_BIT: u64 = 1 << 60;
 /// Synthetic group uid for the Geometry Options row of a 3D text or shape layer in a Classic 3D
 /// comp, which only offers "Change Renderer…" (never a real property uid).
 const GEOM_BIT: u64 = 1 << 59;
+
+/// Synthetic group uid for an effect's Compositing Options row, which shows also while the effect
+/// has no mask reference and so no such group (never a real property uid).
+const COMPOSITING_BIT: u64 = 1 << 58;
+
+/// The name of that row.
+const COMPOSITING_NAME: &str = "Compositing Options";
+
+/// The Compositing Options row at the end of a video effect, and its mask references when open.
+fn compositing_rows(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open: Option<&std::collections::BTreeSet<u64>>) {
+    let GroupKind::Effect { effect } = &g.kind else { return };
+    if !effectcraft_engine::effects::takes_masks(effect) {
+        return;
+    }
+    let uid = COMPOSITING_BIT | g.uid;
+    let has_children = effect_masks::references(g).next().is_some();
+    // (search results show every group open)
+    let open = has_children && open.is_none_or(|open| open.contains(&uid));
+    rows.push(Row { layer: l.id, depth, kind: RowKind::Group { uid, name: COMPOSITING_NAME.into(), open, has_children, fx: None, eye: None } });
+    if open {
+        rows.extend(effect_masks::references(g).map(|p| Row { layer: l.id, depth: depth + 1, kind: RowKind::Prop { uid: p.uid } }));
+    }
+}
 
 /// Classic 3D comps don't extrude: a 3D text or shape layer's Geometry Options row offers to
 /// change the renderer instead, as in After Effects.
@@ -439,7 +462,7 @@ struct Row {
     kind: RowKind,
 }
 
-const AV_W: f32 = 94.0;
+const AV_W: f32 = 112.0;
 const LABEL_W: f32 = 20.0;
 const NUM_W: f32 = 26.0;
 const SW: f32 = 19.0;
@@ -810,7 +833,7 @@ fn column_at(cw: &Cols, x: f32) -> Option<&'static str> {
 /// says: (column, key, short name, explanation), in the order the header draws them. Over a layer
 /// switch the key is that switch's name, and the row's switch shows the same text
 /// ([`switch_tip`]).
-pub const HEADER_TIPS: [(&str, &str, &str, &str); 16] = [
+pub const HEADER_TIPS: [(&str, &str, &str, &str); 17] = [
     ("av", "video", "Video", "Video: shows or hides the layer's picture in the composition"),
     ("av", "audio", "Audio", "Audio: turns the layer's sound on or off"),
     ("av", "solo", "Solo", "Solo: while any layer is soloed, only the soloed layers render"),
@@ -821,6 +844,7 @@ pub const HEADER_TIPS: [(&str, &str, &str, &str); 16] = [
         "Auto Proxy",
         "Auto Proxy: render this layer at 100% resolution with transparency (ProRes 4444 RGBA) and replace it with the proxy; click again to remove",
     ),
+    ("av", "blenderLive", "Blender Live GUI", "Blender Live GUI: open this Blender 3D layer in a live-linked Blender GUI window for real-time editing"),
     ("label", "label", "Label", "Label: the layer's color label; click a layer's swatch to pick another"),
     ("num", "num", "#", "Layer number: the layer's place in the stack, counted from the top"),
     ("switches", "shy", "Shy", "Shy: the layer leaves the Timeline while Hide Shy Layers is on"),
@@ -1257,6 +1281,9 @@ fn display_name(app: &EffectcraftApp, l: &Layer, ectx: Option<&EvalCtx<'_>>) -> 
             return text;
         }
     }
+    if l.source.is_blender_settings() && l.name == "Blender Settings" {
+        return tr("Blender Settings").to_string();
+    }
     l.name.clone()
 }
 
@@ -1286,6 +1313,8 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
             match c {
                 // A shape group's inner Contents is elided (as in AE): no row, items at the same depth.
                 Node::Group(sg) if g.match_id == "group" && sg.match_id == "contents" => all(l, sg, depth, out),
+                // (listed below, also without references)
+                Node::Group(sg) if sg.match_id == effect_masks::GROUP => {}
                 Node::Group(sg) => {
                     out.push(group_row(l, sg, depth, g));
                     all(l, sg, depth + 1, out);
@@ -1294,6 +1323,7 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
                 _ => {}
             }
         }
+        compositing_rows(out, l, g, depth, None);
     }
     /// The children of `g` that match `q`: a name-matching group brings its whole contents
     /// (`all`); otherwise the search recurses and keeps only subtrees with hits. A shape
@@ -1303,6 +1333,7 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
             match c {
                 // A shape group's inner Contents is elided (as in AE): search through it, no row.
                 Node::Group(sg) if g.match_id == "group" && sg.match_id == "contents" => rec(l, sg, depth, q, out),
+                Node::Group(sg) if sg.match_id == effect_masks::GROUP => {}
                 Node::Group(sg) if depth > 1 || group_visible(sg, l) => {
                     // An effect group also matches the name the row draws, so a search finds
                     // `高斯模糊` in a Chinese interface and `Gaussian Blur` in an English one.
@@ -1325,6 +1356,9 @@ fn search_rows(l: &Layer, q: &str) -> Vec<Row> {
                 }
                 _ => {}
             }
+        }
+        if COMPOSITING_NAME.to_lowercase().contains(q) || effect_masks::references(g).any(|p| p.name.to_lowercase().contains(q)) {
+            compositing_rows(out, l, g, depth, None);
         }
     }
     let mut out = vec![];
@@ -1453,6 +1487,12 @@ fn build_rows_in(app: &EffectcraftApp, comp: &Comp, ectx: Option<&EvalCtx<'_>>) 
     let mut rows = Vec::new();
     for l in &comp.layers {
         if comp.hide_shy && l.switches.shy {
+            continue;
+        }
+        if search.is_empty() && comp.is_hidden_by_collapsed_group(l.id) {
+            continue;
+        }
+        if comp.hide_shy && comp.effective_shy(l) {
             continue;
         }
         if !search.is_empty() {
@@ -1858,6 +1898,8 @@ fn push_group(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open:
             Node::Group(sg) if g.match_id == "group" && sg.match_id == "contents" => {
                 push_group(rows, l, sg, depth, open);
             }
+            // (shown last, by `compositing_rows`)
+            Node::Group(sg) if sg.match_id == effect_masks::GROUP => {}
             Node::Group(sg) => {
                 let o = open.contains(&sg.uid);
                 let fx = matches!(sg.kind, GroupKind::Effect { .. }).then_some(sg.enabled);
@@ -1875,16 +1917,21 @@ fn push_group(rows: &mut Vec<Row>, l: &Layer, g: &PropGroup, depth: usize, open:
             _ => {}
         }
     }
+    compositing_rows(rows, l, g, depth, Some(open));
 }
 
 fn layer_icon(l: &Layer, project: &effectcraft_engine::project::Project) -> Icon {
+    if l.group_folder {
+        return Icon::Folder;
+    }
     match &l.source {
         LayerSource::Text => Icon::TextLayer,
         LayerSource::Shape => Icon::ShapeLayer,
         LayerSource::Null => Icon::Null,
         LayerSource::Camera => Icon::Camera,
         LayerSource::Light { .. } => Icon::Light,
-        LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } => Icon::Cube,
+        LayerSource::Model { .. } | LayerSource::Primitive { .. } => Icon::Cube,
+        LayerSource::Blender { .. } | LayerSource::BlenderSettings => Icon::Blender,
         LayerSource::Comp { .. } => Icon::Comp,
         LayerSource::Solid { .. } => {
             if l.switches.adjustment {
@@ -2028,10 +2075,14 @@ fn edited_layers(layer: LayerId, selected: &[LayerId]) -> Vec<u64> {
 /// Whether the Timeline shows switch `name`'s cell on `layer`'s row (A/V Features and Switches
 /// columns): a layer that has no such cell isn't one a click gives the switch to either.
 fn switch_applies(layer: &Layer, name: &str, project: &Project) -> bool {
+    if layer.source.is_blender_settings() {
+        return false;
+    }
     match name {
         "video" | "lock" | "shy" => true,
-        "audio" => layer.props.sub("audio").is_some(),
-        "solo" | "quality" | "motionBlur" | "adjustment" => layer.source.is_av(),
+        "audio" => layer.group_folder || layer.props.sub("audio").is_some(),
+        "solo" => layer.source.is_av() || layer.group_folder,
+        "quality" | "motionBlur" | "adjustment" => layer.source.is_av(),
         "collapse" => collapse_applies(layer, project),
         "fx" => layer.effects().is_some_and(|f| !f.children.is_empty()),
         "frameBlend" => matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Comp { .. }),
@@ -2615,6 +2666,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     pick_whip_edge_scroll(app, &g.tl);
     marquee::scroll(app, g);
     draw_rows(app, ui, g, &ectx);
+    draw_tree_guides(app, g);
     let width_key = value_overflow_id(cid);
     let props: std::collections::HashSet<u64> = g.tl.rows.iter().filter_map(|r| if let RowKind::Prop { uid } = r.kind { Some(uid) } else { None }).collect();
     let changed = g.tl.ctx.data_mut(|data| {
@@ -2728,6 +2780,132 @@ fn apply_actions(app: &mut EffectcraftApp, ctx: &egui::Context, actions: Vec<(St
     }
 }
 
+/// Draws straight 90° L-shaped tree indent guide lines (`├` / `└`) for layer group folders
+/// and twirled-open property/group trees inside the Timeline Name column.
+fn draw_tree_guides(app: &EffectcraftApp, g: &Rw) {
+    let clip = g.left_clip.intersect(Rect::from_min_max(pos2(g.tl.cw.name, g.tl.rows_rect.min.y), pos2(g.tl.cw.name_end, g.tl.rows_rect.max.y)));
+    if !clip.is_positive() {
+        return;
+    }
+    let gp = g.lp.with_clip_rect(clip);
+    let stroke = widgets::tree_guide_stroke(&g.tl.t);
+    let flush = |x: f32, top_y: f32, branches: &[(f32, f32)]| {
+        if let Some(&(last_y, _)) = branches.last()
+            && top_y <= clip.max.y
+            && last_y >= clip.min.y
+        {
+            widgets::tree_guide_lines(&gp, stroke, x, top_y, branches);
+        }
+    };
+    let is_ancestor = |comp: &Comp, child: &Layer, ancestor: LayerId| -> bool {
+        let mut cur = child.group_id;
+        let mut guard = 0usize;
+        while let Some(gid) = cur {
+            if gid == ancestor {
+                return true;
+            }
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            cur = comp.layer(gid).and_then(|l| l.group_id);
+        }
+        false
+    };
+    let comp = &g.tl.comp;
+    let rh = g.tl.rh;
+    let cw_name = g.tl.cw.name;
+    let mut y = g.tl.rows_rect.min.y - app.ui.timeline.scroll_y;
+    let mut prop_stack: Vec<(usize, f32, f32, Vec<(f32, f32)>)> = Vec::new();
+    let mut folder_stack: Vec<(LayerId, f32, f32, Vec<(f32, f32)>)> = Vec::new();
+
+    for row in g.tl.rows.iter() {
+        let hh = row_height(row, rh);
+        let cy = y + rh / 2.0;
+        y += hh;
+        let Some(layer) = comp.layer(row.layer) else { continue };
+        let g_indent = comp.group_depth(layer.id) as f32 * 14.0;
+        let self_indent = if layer.group_folder && row.depth > 0 { 14.0 } else { 0.0 };
+        let base_x = cw_name + g_indent;
+        let indent = base_x + self_indent + 8.0 + 14.0 * row.depth as f32;
+        match &row.kind {
+            RowKind::Layer => {
+                while let Some((_, x, top_y, branches)) = prop_stack.pop() {
+                    flush(x, top_y, &branches);
+                }
+                while let Some((fid, ..)) = folder_stack.last() {
+                    if is_ancestor(comp, layer, *fid) {
+                        break;
+                    }
+                    if let Some((_, x, top_y, branches)) = folder_stack.pop() {
+                        flush(x, top_y, &branches);
+                    }
+                }
+                if let Some((fid, _, _, branches)) = folder_stack.last_mut()
+                    && layer.group_id == Some(*fid)
+                {
+                    branches.push((cy, base_x + 2.0));
+                }
+                if layer.group_folder {
+                    folder_stack.push((layer.id, base_x + 8.0, cy + 7.0, Vec::new()));
+                }
+                let tw_x = if layer.group_folder { base_x + 22.0 } else { base_x + 8.0 };
+                prop_stack.push((0, tw_x, cy + 7.0, Vec::new()));
+            }
+            RowKind::Group { has_children, .. } => {
+                while let Some((d, ..)) = prop_stack.last() {
+                    if *d < row.depth {
+                        break;
+                    }
+                    if let Some((_, x, top_y, branches)) = prop_stack.pop() {
+                        flush(x, top_y, &branches);
+                    }
+                }
+                if let Some((_, _, _, branches)) = prop_stack.last_mut() {
+                    let tx = if *has_children { indent - 6.0 } else { indent + 7.0 };
+                    branches.push((cy, tx));
+                }
+                prop_stack.push((row.depth, indent, cy + 6.5, Vec::new()));
+            }
+            RowKind::Prop { uid } => {
+                while let Some((d, ..)) = prop_stack.last() {
+                    if *d < row.depth {
+                        break;
+                    }
+                    if let Some((_, x, top_y, branches)) = prop_stack.pop() {
+                        flush(x, top_y, &branches);
+                    }
+                }
+                if let Some((_, _, _, branches)) = prop_stack.last_mut() {
+                    let static_only = layer.props.find(*uid).is_some_and(|p| p.static_only);
+                    let tx = if static_only { indent + 7.0 } else { indent - 8.5 };
+                    branches.push((cy, tx));
+                }
+            }
+            RowKind::Waveform { .. } => {
+                while let Some((d, ..)) = prop_stack.last() {
+                    if *d < row.depth {
+                        break;
+                    }
+                    if let Some((_, x, top_y, branches)) = prop_stack.pop() {
+                        flush(x, top_y, &branches);
+                    }
+                }
+                if let Some((_, _, _, branches)) = prop_stack.last_mut() {
+                    branches.push((cy, indent + 7.0));
+                }
+            }
+            RowKind::Expr { .. } => {}
+        }
+    }
+    while let Some((_, x, top_y, branches)) = prop_stack.pop() {
+        flush(x, top_y, &branches);
+    }
+    while let Some((_, x, top_y, branches)) = folder_stack.pop() {
+        flush(x, top_y, &branches);
+    }
+}
+
 /// Draws the visible rows, top to bottom, each by its kind.
 fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &EvalCtx<'_>) {
     let comp = g.tl.comp.clone();
@@ -2758,6 +2936,8 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
         ui.set_clip_rect(g.left_clip);
         g.hit_rows.push((r, row.clone()));
         let Some(layer) = comp.layer(row.layer) else { continue };
+        let g_indent = comp.group_depth(layer.id) as f32 * 14.0;
+        let self_indent = if layer.group_folder && row.depth > 0 { 14.0 } else { 0.0 };
         let rc = RowCtx {
             row,
             layer,
@@ -2766,7 +2946,7 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
             cy: r.min.y + rh / 2.0,
             is_sel: g.selected.contains(&layer.id),
             ri,
-            indent: cw_name + 6.0 + 14.0 * row.depth as f32,
+            indent: cw_name + g_indent + self_indent + 8.0 + 14.0 * row.depth as f32,
         };
         match &row.kind {
             RowKind::Layer => layer_row(app, ui, g, &rc, ectx),
@@ -2796,7 +2976,7 @@ fn layer_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
         layer_parent_cell(app, ui, g, rc);
     }
     ui.set_clip_rect(g.right_clip);
-    if !g.graph_on {
+    if !g.graph_on && !rc.layer.source.is_blender_settings() {
         layer_bar(app, ui, g, rc);
     }
 }
@@ -3549,6 +3729,7 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         let hr = Rect::from_center_size(pos2(cw.av + 82.0, hy), vec2(9.0, 9.0));
         hp.rect_stroke(hr, 1.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
         hp.rect_filled(hr.shrink(2.5), 0.5, t.text_dim);
+        hic(Icon::Blender, cw.av + 100.0);
     }
     if vis.keys {
         htext("keys", cw.keys + 6.0, "Keys");
@@ -4090,6 +4271,48 @@ fn layer_av_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc
                 }
             }
         }
+        if layer.source.is_blender() {
+            let br = Rect::from_center_size(pos2(cw.av + 100.0, cy), vec2(15.0, 15.0));
+            lp.rect_filled(br.shrink(0.5), 1.0, t.switch_well);
+            let status = app.session.footage.blender_backend().map(|b| b.live_status(layer.id.0)).unwrap_or_default();
+            let resp = ui.interact(br, egui::Id::unique(("av-blender-live", layer.id.0)), Sense::click());
+            let blender_orange = Color32::from_rgb(0xEA, 0x76, 0x00);
+            let icon_col = if status.connected {
+                blender_orange
+            } else if status.launching {
+                blender_orange.gamma_multiply(0.65)
+            } else if resp.hovered() {
+                blender_orange
+            } else {
+                t.text_dim
+            };
+            icons::paint(&lp, br.shrink(1.5), Icon::Blender, icon_col);
+            if status.connected {
+                lp.circle_filled(pos2(br.max.x - 2.5, br.min.y + 2.5), 2.0, Color32::from_rgb(0x4C, 0xD9, 0x64));
+            }
+            let tip = if status.connected {
+                format!("Blender Live GUI connected (rev {})", status.revision)
+            } else if status.launching {
+                "Launching Blender Live GUI…".to_string()
+            } else {
+                tr("Open in Blender Live GUI (live-linked hot editing)").to_string()
+            };
+            let resp = resp.on_hover_text(tip);
+            app.auto.add(
+                &format!("timeline.layer.{}.blenderLive", layer.id.0),
+                br,
+                if status.connected {
+                    "Blender Live GUI (connected)"
+                } else if status.launching {
+                    "Blender Live GUI (launching)"
+                } else {
+                    "Blender Live GUI"
+                },
+            );
+            if resp.clicked() {
+                actions.push(("blender.openLive".into(), json!({"comp": comp_id.0, "layer": layer.id.0})));
+            }
+        }
     }
 }
 
@@ -4151,22 +4374,57 @@ fn layer_twirl_and_icon(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw,
     let row_x0 = if vis.num && (cw.num + NUM_W - cw.name).abs() < 0.5 { cw.num } else { cw.name + 16.0 };
     let row_resp =
         ui.interact(Rect::from_min_max(pos2(row_x0, r.min.y), pos2(cw.name_end, r.max.y)), egui::Id::unique(("row", layer.id.0)), Sense::click_and_drag());
-    // Twirl + icon + name.
-    let tw = Rect::from_center_size(pos2(cw.name + 8.0, cy), vec2(14.0, 14.0));
-    let open = app.ui.timeline.open_layers.contains(&layer.id.0);
-    if widgets::twirl(ui, tw, open, egui::Id::unique(("twirl", layer.id.0)), &t).clicked() {
-        ui_actions.push(UiAct::ToggleLayer(layer.id.0, ui.input(|i| i.modifiers.alt || i.modifiers.command)));
-    }
-    app.auto.add(&format!("timeline.layer.{}.twirl", layer.id.0), tw, "twirl");
-    icons::paint(&lp, Rect::from_center_size(pos2(cw.name + 24.0, cy), vec2(13.0, 13.0)), layer_icon(layer, &app.session.project), t.text_dim);
-    // A guide layer carries a guide mark before its name (After Effects).
-    let name_x = if layer.switches.guide {
-        let mark = Rect::from_center_size(pos2(cw.name + 40.0, cy), vec2(11.0, 11.0));
-        icons::paint(&lp, mark, Icon::Grid, t.text_dim);
-        app.auto.add(&format!("timeline.layer.{}.guide", layer.id.0), mark, "Guide Layer");
-        cw.name + 50.0
+    // Twirl + icon + name (indented by enclosing group folder depth).
+    let g_indent = g.tl.comp.group_depth(layer.id) as f32 * 14.0;
+    let base_x = cw.name + g_indent;
+    let name_x = if layer.group_folder {
+        // Dual aligned chevrons: left toggles child layers, right toggles folder settings/properties.
+        let tw_group = Rect::from_center_size(pos2(base_x + 8.0, cy), vec2(14.0, 14.0));
+        let group_open = !layer.group_collapsed;
+        if widgets::twirl(ui, tw_group, group_open, egui::Id::unique(("group-fold", layer.id.0)), &t).on_hover_text(tr("Toggle Group Layers")).clicked() {
+            g.tl.actions.push(("layer.toggleGroupCollapse".into(), json!({"layer": layer.id.0})));
+        }
+        app.auto.add(&format!("timeline.layer.{}.groupCollapse", layer.id.0), tw_group, "Toggle Group Layers");
+
+        let tw_props = Rect::from_center_size(pos2(base_x + 22.0, cy), vec2(14.0, 14.0));
+        let open = app.ui.timeline.open_layers.contains(&layer.id.0);
+        if widgets::twirl(ui, tw_props, open, egui::Id::unique(("twirl", layer.id.0)), &t).on_hover_text(tr("Toggle Folder Settings")).clicked() {
+            ui_actions.push(UiAct::ToggleLayer(layer.id.0, ui.input(|i| i.modifiers.alt || i.modifiers.command)));
+        }
+        app.auto.add(&format!("timeline.layer.{}.twirl", layer.id.0), tw_props, "twirl");
+
+        let icon_rect = Rect::from_center_size(pos2(base_x + 37.0, cy), vec2(13.0, 13.0));
+        icons::paint(&lp, icon_rect, Icon::Folder, t.accent);
+        if layer.switches.guide {
+            let mark = Rect::from_center_size(pos2(base_x + 53.0, cy), vec2(11.0, 11.0));
+            icons::paint(&lp, mark, Icon::Grid, t.text_dim);
+            app.auto.add(&format!("timeline.layer.{}.guide", layer.id.0), mark, "Guide Layer");
+            base_x + 63.0
+        } else {
+            base_x + 47.0
+        }
     } else {
-        cw.name + 34.0
+        let tw = Rect::from_center_size(pos2(base_x + 8.0, cy), vec2(14.0, 14.0));
+        let open = app.ui.timeline.open_layers.contains(&layer.id.0);
+        if widgets::twirl(ui, tw, open, egui::Id::unique(("twirl", layer.id.0)), &t).clicked() {
+            ui_actions.push(UiAct::ToggleLayer(layer.id.0, ui.input(|i| i.modifiers.alt || i.modifiers.command)));
+        }
+        app.auto.add(&format!("timeline.layer.{}.twirl", layer.id.0), tw, "twirl");
+        let icon_rect = Rect::from_center_size(pos2(base_x + 24.0, cy), vec2(13.0, 13.0));
+        if layer.is_pinned_top() {
+            icons::paint(&lp, icon_rect, layer_icon(layer, &app.session.project), t.accent);
+        } else {
+            icons::paint(&lp, icon_rect, layer_icon(layer, &app.session.project), t.text_dim);
+        }
+        // A guide layer carries a guide mark before its name (After Effects).
+        if layer.switches.guide {
+            let mark = Rect::from_center_size(pos2(base_x + 40.0, cy), vec2(11.0, 11.0));
+            icons::paint(&lp, mark, Icon::Grid, t.text_dim);
+            app.auto.add(&format!("timeline.layer.{}.guide", layer.id.0), mark, "Guide Layer");
+            base_x + 50.0
+        } else {
+            base_x + 34.0
+        }
     };
     (row_resp, name_x)
 }
@@ -4221,7 +4479,23 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
         // The selected layer's name sits in a light cell with dark text.
         let name_col = if is_sel { Color32::from_gray(0x16) } else { t.text };
         // Evaluated once: a Source Text expression runs per call.
-        let name = display_name(app, layer, Some(ectx));
+        let mut name = display_name(app, layer, Some(ectx));
+        if layer.group_folder {
+            let mut tags = Vec::new();
+            if let Some(r) = layer.group_renderer {
+                tags.push(match r {
+                    effectcraft_engine::project::Renderer::Classic3D => tr("Classic 3D"),
+                    effectcraft_engine::project::Renderer::Advanced3D => tr("Advanced 3D"),
+                    effectcraft_engine::project::Renderer::Blender3D => tr("Blender 3D"),
+                });
+            }
+            if layer.group_layer_order_3d {
+                tags.push(tr("Layer Order"));
+            }
+            if !tags.is_empty() {
+                name = format!("{name} [{}]", tags.join(" · "));
+            }
+        }
         if is_sel {
             let g = lp.layout_no_wrap(name.clone(), Tokens::ui(12.0), name_col);
             let cell = Rect::from_min_max(
@@ -4246,12 +4520,32 @@ fn layer_row_actions(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc
     let layer = rc.layer;
     let left = rc.left;
     let is_sel = rc.is_sel;
-    // Locked layers can't be selected or moved (unlock them with the lock switch).
-    let locked = layer.switches.locked;
-    if row_resp.drag_started_by(egui::PointerButton::Primary) && !locked {
+    // Locked or pinned-top layers can't be dragged.
+    let locked = comp.effective_locked(layer);
+    let pinned = layer.is_pinned_top();
+    if row_resp.drag_started_by(egui::PointerButton::Primary) && !locked && !pinned {
         // The selected layers move together; an unselected row moves alone.
-        let moving: Vec<u64> = if is_sel { comp.layers.iter().filter(|l| selected.contains(&l.id)).map(|l| l.id.0).collect() } else { vec![layer.id.0] };
-        ctx.data_mut(|d| d.insert_temp(layer_drag_id(), LayerDrag { comp: cid, owner: row_resp.id, layers: moving }));
+        // Dragging a group folder carries its descendants.
+        let base_moving: Vec<LayerId> =
+            if is_sel { comp.layers.iter().filter(|l| selected.contains(&l.id) && !l.is_pinned_top()).map(|l| l.id).collect() } else { vec![layer.id] };
+        let mut moving: Vec<u64> = Vec::new();
+        for l in &comp.layers {
+            if base_moving.contains(&l.id) {
+                if !moving.contains(&l.id.0) {
+                    moving.push(l.id.0);
+                }
+                if l.group_folder {
+                    for desc in comp.group_descendants(l.id) {
+                        if !moving.contains(&desc.0) && !comp.layer(desc).is_some_and(Layer::is_pinned_top) {
+                            moving.push(desc.0);
+                        }
+                    }
+                }
+            }
+        }
+        if !moving.is_empty() {
+            ctx.data_mut(|d| d.insert_temp(layer_drag_id(), LayerDrag { comp: cid, owner: row_resp.id, layers: moving }));
+        }
     }
     app.auto.add(&format!("timeline.layer.{}.row", layer.id.0), left, &layer.name);
     if row_resp.clicked() && !locked {
@@ -4777,7 +5071,7 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> (Strin
         _ => None,
     }) {
         Some(effect) => (crate::i18n::effects::group(effect, name), effectcraft_engine::effects::find(effect).is_none()),
-        None => (name.clone(), false),
+        None => (tr(name).to_string(), false),
     };
     // Selected groups (an effect, a mask, a shape group…) highlight like selected
     // property rows.
@@ -4891,7 +5185,17 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
             app.auto.add(&format!("timeline.group.{uid}.missing"), mark, crate::i18n::tr("Effect not installed"));
             at.x = mark.max.x + 4.0;
         }
-        lp.text(at, Align2::LEFT_CENTER, shown, Tokens::ui(12.0), t.text);
+        let text = lp.text(at, Align2::LEFT_CENTER, shown, Tokens::ui(12.0), t.text);
+        // An effect limited to masks shows it also while closed.
+        if layer.props.find_group(*uid).is_some_and(|g| !effect_masks::referenced(layer, g).is_empty()) {
+            let mark = Rect::from_center_size(pos2(text.max.x + 12.0, cy), vec2(14.0, 14.0));
+            icons::paint(&lp, mark, Icon::MaskVis, t.text_dim);
+            let tip = tr("Limited to masks");
+            let resp = ui.interact(mark.intersect(lp.clip_rect()), egui::Id::unique(("tl-fx-masked", uid)), Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tip));
+            app.auto.add(&format!("timeline.group.{uid}.masked"), mark, tip);
+            resp.on_hover_text(tip);
+        }
     }
 }
 
@@ -4922,6 +5226,7 @@ fn group_popups(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &Ro
         }
     }
     dash_buttons(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
+    mask_reference_buttons(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
 }
 
 /// Mask mode and inverted, inline.
@@ -4980,7 +5285,7 @@ fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         gr.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
     }
     shape_path_menu(&mut app.auto, &gr, layer, group, &mut *actions);
-    if gr.clicked() && uid & (WAVE_BIT | GEOM_BIT) == 0 {
+    if gr.clicked() && uid & (WAVE_BIT | GEOM_BIT | COMPOSITING_BIT) == 0 {
         // Shift or Cmd/Ctrl adds the group to the selection, or takes a selected one out, as
         // property rows and Effect Controls headers do (#2552: several effects and styles for
         // one animation preset).
@@ -5075,10 +5380,8 @@ fn waveform_row(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) {
     let graph_x0 = g.tl.graph_x0;
     let tm = g.tl.tm;
     let ctx = g.tl.ctx.clone();
-    let cw = &g.tl.cw;
     let lp = g.lp.clone();
     let gp = g.gp.clone();
-    let row = rc.row;
     let layer = rc.layer;
     let r = rc.r;
     let left = rc.left;
@@ -5086,7 +5389,7 @@ fn waveform_row(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) {
     let ri = rc.ri;
     let RowKind::Waveform { item, .. } = &rc.row.kind else { return };
     lp.rect_filled(left, 0.0, if ri.is_multiple_of(2) { t.row } else { t.row_alt });
-    let indent = cw.name + 6.0 + 14.0 * row.depth as f32;
+    let indent = rc.indent;
     lp.text(pos2(indent + 10.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Waveform"), Tokens::ui(12.0), t.text);
     let wr = Rect::from_min_max(pos2(graph_x0, r.min.y), r.max);
     graph_row(g, r, t.tl_bg);
@@ -5123,7 +5426,6 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     let cw = &g.tl.cw;
     let actions = &mut g.tl.actions;
     let lp = g.lp.clone();
-    let row = rc.row;
     let layer = rc.layer;
     let left = rc.left;
     let cy = rc.cy;
@@ -5141,7 +5443,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
             t.row_alt
         },
     );
-    let indent = cw.name + 6.0 + 14.0 * row.depth as f32;
+    let indent = rc.indent;
     lp.text(pos2(indent + 12.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Expression:"), Tokens::ui(11.5), t.text_dim);
     lp.text(pos2(indent + 82.0, cy), Align2::LEFT_CENTER, shown_name(prop).as_ref(), Tokens::ui(11.5), t.text);
     // "=" enable switch and the property pick whip (AE's expression controls).
@@ -5551,33 +5853,31 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         controls.swap(0, 1);
     }
 
-    let mut width = None;
+    let mut rest_width = None;
     let time_display = app.session.project.settings.time_display;
     let comp_rate = ectx.comp.frame_rate;
+    let value_tokens = g.tl.t.for_value(prop.has_expression());
     for control in controls.into_iter().flatten() {
         let next_x = control.max.x + PROPERTY_VALUE_GAP;
         if vx < next_x {
-            // The width with the typing field: a click that opens it must not move the editor.
-            let width = *width.get_or_insert_with(|| {
-                property_value_width(ui, layer, prop, &value, comp_rate, time_display, &g.tl.t.for_value(prop.has_expression()), Some(true))
-            });
+            // Check collision against the at-rest footprint so a value that fits left of the
+            // pick whip (such as a 3D Camera's default Position `[960, 540, -2666.7]`) stays
+            // aligned with its siblings instead of jumping into the narrow Parent & Link column,
+            // and stays anchored when clicked to type.
+            let width = *rest_width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, comp_rate, time_display, &value_tokens, Some(false)));
             if vx + width > control.min.x {
                 vx = next_x;
             }
         }
     }
     let mut room = 0.0;
-    if let Some(width) = width
-        && vx > start_x
-    {
-        let right = vx + width + PROPERTY_VALUE_GAP;
+    if vx > start_x {
+        let typing_width = property_value_width(ui, layer, prop, &value, comp_rate, time_display, &value_tokens, Some(true));
+        let right = vx + typing_width + PROPERTY_VALUE_GAP;
         room = (right - g.tl.outline_end).max(0.0);
         // Typed into, an editor moved past a control scrolls the outline until it is in view.
-        let t = g.tl.t.for_value(prop.has_expression());
-        let (now, rest) = (
-            property_value_width(ui, layer, prop, &value, comp_rate, time_display, &t, None),
-            property_value_width(ui, layer, prop, &value, comp_rate, time_display, &t, Some(false)),
-        );
+        let now = property_value_width(ui, layer, prop, &value, comp_rate, time_display, &value_tokens, None);
+        let rest = rest_width.unwrap_or_else(|| property_value_width(ui, layer, prop, &value, comp_rate, time_display, &value_tokens, Some(false)));
         let out = vx + now + PROPERTY_VALUE_GAP - (g.tl.graph_x0 - 1.0);
         if now > rest && out > 0.0 {
             app.ui.timeline.outline_scroll += out;
@@ -5585,6 +5885,24 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         }
     }
     g.value_rooms.push((*uid, room));
+
+    // Draw the property pick whip (Parent & Link column, AE CC 2018 and later) before the value
+    // editor so an active typing field that temporarily extends past the at-rest footprint paints
+    // cleanly on top instead of having the spiral icon cut across it.
+    if let Some(whip) = whip {
+        pick_whip(
+            app,
+            ui,
+            &lp,
+            whip,
+            (WHIP_PROP, layer.id.0, *uid),
+            WhipText {
+                auto: &format!("timeline.prop.{uid}.propertyPickWhip"),
+                label: "Property pick whip",
+                hint: crate::i18n::tr("Property pick whip: drag onto a property"),
+            },
+        );
+    }
 
     let mut ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
     let dims = if global.is_some() {
@@ -5605,22 +5923,6 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     };
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
-    }
-    // The property pick whip (Parent & Link column, AE CC 2018 and later): dropped on
-    // a property it links this one to it, adding the expression if there is none.
-    if let Some(whip) = whip {
-        pick_whip(
-            app,
-            ui,
-            &lp,
-            whip,
-            (WHIP_PROP, layer.id.0, *uid),
-            WhipText {
-                auto: &format!("timeline.prop.{uid}.propertyPickWhip"),
-                label: "Property pick whip",
-                hint: crate::i18n::tr("Property pick whip: drag onto a property"),
-            },
-        );
     }
 }
 
@@ -5879,6 +6181,12 @@ fn background_menus(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw) {
     for (response, area) in [(&outline_empty, "outline"), (&empty, "graph")] {
         crate::widgets::context_menu(response, |ui| {
             new_layer_menu(ui, &mut app.auto, &format!("timeline.context.{area}"), &[], actions);
+            let response = ui.button(crate::i18n::tr("New Group Folder"));
+            app.auto.add(&format!("timeline.context.{area}.newGroup"), response.rect, "New Group Folder");
+            if response.clicked() {
+                actions.push(("layer.newGroup".into(), json!({})));
+                ui.close();
+            }
             let response = ui.button(crate::i18n::tr("Composition Settings…"));
             app.auto.add(&format!("timeline.context.{area}.settings"), response.rect, "Composition Settings…");
             if response.clicked() {
@@ -6054,23 +6362,79 @@ fn layer_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
             && valid
             && !layer_rows.is_empty()
         {
-            let (at, line_y) = insertion(&layer_rows, py, rows_rect.min.y);
-            let target = layer_drop_target(&g.tl.rows, &layer_rows, at, moving);
-            if dropped {
-                // Only when the order changes (no empty undo step for a drop in place).
-                let mut order: Vec<u64> = comp.layers.iter().map(|l| l.id.0).filter(|id| !moving.contains(id)).collect();
-                let at = target.and_then(|t| order.iter().position(|id| *id == t.0)).unwrap_or(order.len());
-                order.splice(at..at, moving.iter().copied());
-                if order != comp.layers.iter().map(|l| l.id.0).collect::<Vec<_>>() {
-                    let params = match target {
-                        Some(t) => json!({"layers": moving, "above": t.0}),
-                        None => json!({"layers": moving, "to": "back"}),
-                    };
-                    actions.push(("layer.arrange".into(), params));
+            // Dropping onto the middle half of a group folder row moves the dragged layers into it.
+            let into_folder = layer_rows.iter().find_map(|(rr, id)| {
+                let l = comp.layer(*id)?;
+                if !l.group_folder || l.is_pinned_top() || moving.contains(&id.0) {
+                    return None;
+                }
+                let pad = rr.height() * 0.25;
+                (py >= rr.min.y + pad && py <= rr.max.y - pad).then_some((*rr, *id))
+            });
+            if let Some((rr, fid)) = into_folder {
+                if dropped {
+                    actions.push(("layer.arrange".into(), json!({"layers": moving, "intoGroup": fid.0})));
+                } else {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    p.with_clip_rect(rows_rect).rect_stroke(
+                        Rect::from_min_max(pos2(rect.min.x + 1.0, rr.min.y + 1.0), pos2(graph_x0 - 1.0, rr.max.y - 1.0)),
+                        2.0,
+                        Stroke::new(2.0, t.accent),
+                        StrokeKind::Inside,
+                    );
                 }
             } else {
-                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                p.with_clip_rect(rows_rect).line_segment([pos2(rect.min.x, line_y), pos2(graph_x0, line_y)], Stroke::new(2.0, t.accent));
+                let pinned_vis = layer_rows.iter().take_while(|(_, id)| comp.layer(*id).is_some_and(Layer::is_pinned_top)).count();
+                let (raw_at, mut line_y) = insertion(&layer_rows, py, rows_rect.min.y);
+                let at = raw_at.map(|i| i.max(pinned_vis));
+                if let Some(first_unpinned) = layer_rows.get(pinned_vis)
+                    && raw_at.is_some_and(|i| i < pinned_vis)
+                {
+                    line_y = first_unpinned.0.min.y;
+                }
+                let target = layer_drop_target(&g.tl.rows, &layer_rows, at, moving);
+                let prev_row = at
+                    .unwrap_or(layer_rows.len())
+                    .checked_sub(1)
+                    .and_then(|i| layer_rows.get(i))
+                    .and_then(|(_, id)| comp.layer(*id))
+                    .filter(|l| !moving.contains(&l.id.0));
+                let target_group: Option<u64> = if let Some(tid) = target
+                    && let Some(gid) = comp.layer(tid).and_then(|l| l.group_id)
+                    && !moving.contains(&gid.0)
+                {
+                    Some(gid.0)
+                } else if let Some(pr) = prev_row
+                    && pr.group_folder
+                    && !pr.group_collapsed
+                {
+                    Some(pr.id.0)
+                } else {
+                    None
+                };
+                if dropped {
+                    let mut order: Vec<u64> = comp.layers.iter().map(|l| l.id.0).filter(|id| !moving.contains(id)).collect();
+                    let pos = target.and_then(|t| order.iter().position(|id| *id == t.0)).unwrap_or(order.len());
+                    order.splice(pos..pos, moving.iter().copied());
+                    let order_changed = order != comp.layers.iter().map(|l| l.id.0).collect::<Vec<_>>();
+                    let group_changed = moving.iter().any(|mid| {
+                        let Some(l) = comp.layer(LayerId(*mid)) else { return false };
+                        if l.group_id.is_some_and(|gid| moving.contains(&gid.0)) {
+                            return false;
+                        }
+                        l.group_id.map(|g| g.0) != target_group
+                    });
+                    if order_changed || group_changed {
+                        let params = match target {
+                            Some(t) => json!({"layers": moving, "above": t.0, "setGroup": target_group}),
+                            None => json!({"layers": moving, "to": "back", "setGroup": target_group}),
+                        };
+                        actions.push(("layer.arrange".into(), params));
+                    }
+                } else {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    p.with_clip_rect(rows_rect).line_segment([pos2(rect.min.x, line_y), pos2(graph_x0, line_y)], Stroke::new(2.0, t.accent));
+                }
             }
         }
     }
@@ -6764,6 +7128,9 @@ fn walk_groups(g: &PropGroup, out: &mut Vec<u64>) {
     if g.match_id == "audio" {
         out.push(WAVE_BIT | g.uid);
     }
+    if matches!(g.kind, GroupKind::Effect { .. }) {
+        out.push(COMPOSITING_BIT | g.uid);
+    }
     for sg in g.groups() {
         out.push(sg.uid);
         walk_groups(sg, out);
@@ -6773,6 +7140,53 @@ fn walk_groups(g: &PropGroup, out: &mut Vec<u64>) {
 /// The group `uid` anywhere under `g`.
 fn find_group(g: &PropGroup, uid: u64) -> Option<&PropGroup> {
     g.groups().find_map(|sg| if sg.uid == uid { Some(sg) } else { find_group(sg, uid) })
+}
+
+/// An effect's Compositing Options "+" / "−" buttons (add or remove a mask reference).
+fn mask_reference_buttons(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    layer: &Layer,
+    uid: u64,
+    at: Pos2,
+    actions: &mut Vec<(String, serde_json::Value)>,
+) {
+    if uid & (WAVE_BIT | GEOM_BIT | COMPOSITING_BIT) != COMPOSITING_BIT {
+        return;
+    }
+    let Some(effect) = layer.props.find_group(uid & !COMPOSITING_BIT) else { return };
+    let t = app.tokens;
+    let any = effect_masks::references(effect).next().is_some();
+    for (i, (sym, key, id, tip, on)) in [
+        ("+", "addMask", "effect.addMaskReference", "Add Mask Reference", true),
+        ("\u{2212}", "removeMask", "effect.removeMaskReference", "Remove Mask Reference", any),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let on = on && !layer.switches.locked;
+        let r = Rect::from_center_size(pos2(at.x + 12.0 + i as f32 * 20.0, at.y), vec2(16.0, 16.0));
+        let resp = ui.interact(r, egui::Id::unique(("tl-maskref", effect.uid, i)), if on { Sense::click() } else { Sense::hover() }).on_hover_text(tr(tip));
+        crate::a11y::button(&resp, tr(tip), on);
+        widgets::focus_outline(ui, &resp, &t);
+        p.rect_stroke(r.shrink(1.0), 2.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
+        let color = if !on {
+            t.text_faint
+        } else if resp.hovered() {
+            t.text
+        } else {
+            t.text_dim
+        };
+        p.text(r.center(), Align2::CENTER_CENTER, sym, Tokens::ui(12.0), color);
+        app.auto.add(&format!("timeline.group.{}.{key}", effect.uid), r, tip);
+        if on && resp.clicked() {
+            actions.push((id.into(), json!({"layer": layer.id.0, "effect": effect.uid})));
+            if i == 0 {
+                app.ui.timeline.open_groups.insert(uid);
+            }
+        }
+    }
 }
 
 /// A stroke's Dashes "+" / "−" buttons (add or remove a Dash/Gap pair).
@@ -7081,6 +7495,14 @@ pub(crate) struct LayerMenuCaps {
     pub text: bool,
     /// The layer has a source item to reveal in the Project panel.
     pub source: bool,
+    /// A Blender 3D scene layer: Live GUI and Custom Property sync.
+    pub blender: bool,
+    /// A pinned Blender Settings layer (non-deletable, non-draggable).
+    pub blender_settings: bool,
+    /// A group folder layer.
+    pub group_folder: bool,
+    /// Inside a group folder.
+    pub in_group: bool,
     /// A single unlocked footage layer with known image bounds.
     pub fit_mask: bool,
 }
@@ -7091,6 +7513,10 @@ impl LayerMenuCaps {
             vector: vector_footage_layer(project, layer),
             text: matches!(layer.source, LayerSource::Text),
             source: layer.source.item().is_some_and(|item| project.item(item).is_some()),
+            blender: layer.source.is_blender(),
+            blender_settings: layer.source.is_blender_settings(),
+            group_folder: layer.group_folder,
+            in_group: layer.group_id.is_some(),
             fit_mask: !layer.switches.locked && matches!(layer.source, LayerSource::Footage { .. }) && {
                 let (w, h) = effectcraft_engine::render::source_size(project, layer);
                 w > 0 && h > 0
@@ -7127,6 +7553,7 @@ pub(crate) fn new_layer_menu(
             ("null", "Null Object", "layer.newNull", json!({})),
             ("shape", "Shape Layer", "layer.newShape", json!({"kind": "none"})),
             ("adjustment", "Adjustment Layer", "layer.newAdjustment", json!({})),
+            ("group", "Group Folder", "layer.newGroup", json!({})),
         ] {
             item(ui, key, label, command, params);
         }
@@ -7179,6 +7606,9 @@ pub(crate) fn layer_menu(
     actions: &mut Vec<(String, serde_json::Value)>,
 ) {
     let Some(&id) = layers.first() else { return };
+    if caps.blender_settings && layers.len() == 1 {
+        return;
+    }
     let (auto, prefix) = auto;
     new_layer_menu(ui, auto, prefix, layers, actions);
     let mut item = |ui: &mut egui::Ui, label: &str, cmd: &str, params: serde_json::Value| {
@@ -7189,6 +7619,11 @@ pub(crate) fn layer_menu(
         }
     };
     item(ui, "Layer Settings…", "layer.settings", json!({}));
+    if caps.blender {
+        item(ui, tr("Open in Blender Live GUI"), "blender.openLive", json!({"layer": id}));
+        item(ui, tr("Sync Blender Controls (Shape Keys & Properties)"), "blender.syncControls", json!({"layer": id}));
+        item(ui, tr("Sync Blender Custom Properties"), "blender.syncCustomProps", json!({"layer": id}));
+    }
     if caps.source {
         item(ui, "Reveal Layer Source in Project", "layer.revealSource", json!({"layers": layers}));
     }
@@ -7256,6 +7691,19 @@ pub(crate) fn layer_menu(
         item(ui, "Send Layer to Back", "layer.arrange", json!({"layers": layers, "to": "back"}));
     });
     ui.separator();
+    item(ui, "Group Layers", "layer.group", json!({"layers": layers}));
+    if caps.group_folder || caps.in_group {
+        item(ui, "Ungroup Layers", "layer.ungroup", json!({"layer": id}));
+        ui.menu_button(crate::i18n::tr("Group 3D Options"), |ui| {
+            item(ui, "Renderer: Inherit", "layer.groupSettings", json!({"layer": id, "renderer": "inherit"}));
+            item(ui, "Renderer: Classic 3D", "layer.groupSettings", json!({"layer": id, "renderer": "classic3d"}));
+            item(ui, "Renderer: Advanced 3D", "layer.groupSettings", json!({"layer": id, "renderer": "advanced3d"}));
+            item(ui, "Renderer: Blender 3D", "layer.groupSettings", json!({"layer": id, "renderer": "blender3d"}));
+            ui.separator();
+            item(ui, "Layer-Order 3D (On)", "layer.groupSettings", json!({"layer": id, "layerOrder3d": true}));
+            item(ui, "Layer-Order 3D (Off)", "layer.groupSettings", json!({"layer": id, "layerOrder3d": false}));
+        });
+    }
     item(ui, "Pre-compose…", "layer.precompose", json!({"layers": layers}));
     item(ui, "Duplicate", "edit.duplicate", json!({"layers": layers}));
     item(ui, "Split Layer", "edit.splitLayer", json!({"layers": layers}));
@@ -7395,6 +7843,7 @@ fn property_value_width(
             let revolutions = widgets::hot_number_width(ui, id, revolutions as f64, 0, "x", t.hot_text, typing);
             revolutions + if degrees < 0.0 { 0.0 } else { text_width("+".into()) } + number(scalar, degrees, 1, "°") - 4.0
         }
+        Value::Scalar(_) if matches!(prop.ui, ParamUi::Mask) => PROPERTY_POPUP_W,
         Value::Scalar(value) if is_time_remap(layer, prop) => {
             let display = format_time_remap(*value, comp_rate, time_display);
             widgets::hot_text_width(ui, scalar, &display, t.hot_text, typing)
@@ -7558,6 +8007,7 @@ fn vector_link(layer: &Layer, prop: &Property) -> (bool, bool, bool, bool) {
 /// multi-dimension value's fields, one per dimension (none for other values).
 fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, value: &Value, actions: &mut Vec<(String, serde_json::Value)>) -> Vec<Rect> {
     match value {
+        Value::Scalar(v) if matches!(ve.prop.ui, ParamUi::Mask) => mask_editor(app, ui, ve, actions, *v),
         Value::Scalar(_) => scalar_editor(app, ui, ve, actions, value),
         Value::Vec2(_) | Value::Vec3(_) => return vector_editor(app, ui, ve, actions, value),
         Value::Color(_) => color_editor(app, ui, ve, actions, value),
@@ -7789,17 +8239,22 @@ fn enum_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
             return;
         }
         let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));
+        let display_options: Vec<String> = if crypto.is_some() || prop.match_id == "animation" {
+            options.iter().cloned().collect()
+        } else {
+            options.iter().map(|o| tr(o).to_string()).collect()
+        };
         let label = match &crypto {
             Some((_, shown)) => shown.clone().unwrap_or_default(),
-            None => options.get(*i as usize).cloned().unwrap_or_default(),
+            None => display_options.get(*i as usize).cloned().unwrap_or_default(),
         };
-        let cur = if crypto.is_some() { options.iter().position(|o| *o == label) } else { Some(*i as usize) };
+        let cur = if crypto.is_some() { display_options.iter().position(|o| *o == label) } else { Some(*i as usize) };
         let pop = egui::Id::unique(("epop", uid));
         if widgets::dropdown(ui, r, &label, &t, egui::Id::unique(("en", uid))).clicked() {
             widgets::open_popup(ui, pop);
         }
         app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
-        if let Some(ni) = widgets::popup_menu(ui, pop, r.left_bottom(), &options, cur) {
+        if let Some(ni) = widgets::popup_menu(ui, pop, r.left_bottom(), &display_options, cur) {
             let value = crypto.as_ref().and_then(|(choices, _)| choices.get(ni)).map_or(ni, |c| c.0);
             ve.set_step(actions, json!(value));
         }
@@ -8015,6 +8470,24 @@ fn paint_shape_curve(
         })
         .collect();
     cp.add(egui::Shape::line(pts, Stroke::new(1.5, stroke_col)));
+}
+
+/// A menu of the layer's masks, as in Effect Controls.
+fn mask_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: f64) {
+    let (at, uid) = (ve.at, ve.uid);
+    let t = app.tokens;
+    let options = widgets::mask_options(ve.layer);
+    let cur = value.round().max(0.0) as usize;
+    let shown = options.get(cur).cloned().unwrap_or_else(|| tr("None").to_string());
+    let r = Rect::from_min_size(pos2(at.x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));
+    let pop = egui::Id::unique(("tl-mask-pop", uid));
+    if widgets::dropdown(ui, r, &shown, &t, egui::Id::unique(("tl-mask", uid))).clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    app.auto.add(&format!("timeline.prop.{uid}.value"), r, &ve.prop.name);
+    if let Some(i) = widgets::popup_menu(ui, pop, r.left_bottom(), &options, Some(cur)) {
+        ve.set_step(actions, json!(i as f64));
+    }
 }
 
 /// A layer reference picker.

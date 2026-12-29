@@ -8,9 +8,9 @@ pub(super) const DIAL_ROW: f32 = 64.0;
 
 // The effect title starts at 44 pt. Each level's names sit one tree step farther in;
 // reserve the same icon gutter for properties and groups so sibling names align.
-pub(super) const PARAM_NAME_X: f32 = 58.0;
+pub(super) const PARAM_NAME_X: f32 = 72.0;
 
-pub(super) const TREE_INDENT: f32 = 14.0;
+pub(super) const TREE_INDENT: f32 = 26.0;
 
 /// Selecting any descendant activates its owning effect without replacing the property
 /// selection used by keyframe editing, copy and delete.

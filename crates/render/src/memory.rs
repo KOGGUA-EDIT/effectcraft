@@ -521,6 +521,37 @@ pub fn decode_limit(floor: usize, need: usize) -> usize {
     floor.max(DECODE_LIMIT.load(Ordering::SeqCst))
 }
 
+/// Adapter exposing all plug-in declared cache pools to the unified [`Accountant`].
+struct PluginCacheHolder;
+
+impl MemoryHolder for PluginCacheHolder {
+    fn name(&self) -> &'static str {
+        "plug-in cache pools"
+    }
+    fn bytes(&self) -> usize {
+        effectcraft_effects::plugin_cache::bytes()
+    }
+    fn oldest(&self) -> Option<Candidate> {
+        let e = effectcraft_effects::plugin_cache::oldest()?;
+        Some(Candidate::new(e.used, e.bytes, e.cost_us))
+    }
+    fn drop_oldest(&self) -> usize {
+        effectcraft_effects::plugin_cache::drop_oldest()
+    }
+    fn refills(&self) -> u64 {
+        effectcraft_effects::plugin_cache::refills()
+    }
+}
+
+/// Register the global plug-in cache pool holder with `accountant` and install its timing/growth
+/// hooks (safe to call repeatedly).
+pub fn register_plugin_cache_holder(accountant: &Accountant) {
+    static HOLDER: std::sync::OnceLock<Arc<dyn MemoryHolder>> = std::sync::OnceLock::new();
+    let holder = HOLDER.get_or_init(|| Arc::new(PluginCacheHolder));
+    accountant.register(holder);
+    effectcraft_effects::plugin_cache::set_hooks(tick, |n| Accountant::global().note_growth(n));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

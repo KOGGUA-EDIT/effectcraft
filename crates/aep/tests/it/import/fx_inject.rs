@@ -263,6 +263,19 @@ pub fn bytes_with_effect(match_name: &str, make: impl Fn(&Chunk<'_>) -> Chunk<'s
     write(&file).unwrap()
 }
 
+/// `synthetic.aep` with Compositing Options holding `opacity` as its Effect Opacity record (the value
+/// group's `ADBE Effect Built In Params` group with `ADBE Effect Mask Opacity`, as After Effects
+/// 26.5 stores an Effect Opacity other than 100 %).
+pub fn with_effect_opacity(mut sspc: Chunk<'static>, opacity: Chunk<'static>) -> Chunk<'static> {
+    let options =
+        Chunk::list(*b"tdgp", vec![Chunk::data(*b"tdsb", 1u32.to_be_bytes().to_vec()), tdmn("ADBE Effect Mask Opacity"), opacity, tdmn("ADBE Group End")]);
+    let values = sspc.children_mut().iter_mut().find(|c| c.is_list(b"tdgp")).expect("the value group");
+    let mut kids = values.children().to_vec();
+    kids.extend([tdmn("ADBE Effect Built In Params"), options]);
+    *values = Chunk::list(*b"tdgp", kids);
+    sspc
+}
+
 /// `synthetic.aep` with `fx` in place of the Glow effect.
 pub fn bytes_with(fx: &Fx) -> Vec<u8> {
     bytes_with_effect(fx.match_name, |t| sspc(fx, t))

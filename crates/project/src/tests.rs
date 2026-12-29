@@ -791,7 +791,8 @@ fn a_deeply_nested_key_edit_keeps_the_whole_span() {
 }
 
 /// On a reversed layer (negative stretch) the first keys play last: an edit of the first key
-/// reaches from the next keys' time to the out point, not from the in point (#3324).
+/// reaches from the next key's time to the out point for linear keys, and two keys ahead when
+/// the next key uses auto-Bezier (#3324).
 #[test]
 fn a_first_key_edit_on_a_reversed_layer_reaches_the_out_point() {
     // (a layer from 0 to 10 s reversed: start 10 s, so layer time t shows at 10 - t)
@@ -802,9 +803,77 @@ fn a_first_key_edit_on_a_reversed_layer_reaches_the_out_point() {
     let spans = b.keyframe_spans(&a, true, false).unwrap();
     let (s, e) = spans[0];
     assert_eq!(spans.len(), 1);
-    // Keys at layer 1, 2, 3 s show at 9, 8, 7 s; the first key's edit reaches 7 s (its second key
-    // after) through the out point.
-    assert_eq!((s, e), (Tick::from_seconds_f64(7.0), a.out_point), "{spans:?}");
+    // Keys at layer 1, 2, 3 s show at 9, 8, 7 s; linear keys only affect up to key 1 (8 s).
+    assert_eq!((s, e), (Tick::from_seconds_f64(8.0), a.out_point), "{spans:?}");
+    // With auto-Bezier on the middle key, its slope reads key 0 and key 2, so the edit reaches 7 s.
+    let (mut a_auto, mut b_auto) = (a.clone(), b.clone());
+    a_auto.props.prop_mut("transform/opacity").unwrap().keys[1].auto_bezier = true;
+    b_auto.props.prop_mut("transform/opacity").unwrap().keys[1].auto_bezier = true;
+    let spans = b_auto.keyframe_spans(&a_auto, true, false).unwrap();
+    assert_eq!(spans, vec![(Tick::from_seconds_f64(7.0), a_auto.out_point)], "{spans:?}");
+}
+
+/// Editing the final key of a two-segment animation (keys at 0 s, 1 s, 2 s) leaves the first
+/// segment clean for linear and Easy Ease keys, and reaches back to 0 s only when the middle
+/// key uses auto-Bezier.
+#[test]
+fn editing_second_segment_keeps_first_segment_clean_for_linear_and_eased_keys() {
+    let setup_keys = |auto: bool, eased: bool| {
+        let (mut p, cid) = project_with_layer();
+        let mut l = p.comp(cid).unwrap().layers[0].clone();
+        add_effect(&mut l, exposure(&mut Ids(&mut p.next_id)));
+        let keys: Vec<Keyframe> = [0.0, 1.0, 2.0]
+            .into_iter()
+            .zip([0.0, 1.0, 0.0])
+            .map(|(t, v)| {
+                let mut k = Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v));
+                if eased {
+                    k = k.eased();
+                }
+                if auto {
+                    k.auto_bezier = true;
+                }
+                k
+            })
+            .collect();
+        l.props.prop_mut("effects/#1/master/exposure").unwrap().keys = keys;
+        let mut edited = l.clone();
+        edited.props.prop_mut("effects/#1/master/exposure").unwrap().keys[2].value = Value::Scalar(3.0);
+        (l, edited)
+    };
+    let (a, b) = setup_keys(false, false);
+    assert_eq!(b.keyframe_spans(&a, true, false), Some(vec![(Tick::from_seconds_f64(1.0), a.out_point)]));
+    let (a, b) = setup_keys(false, true);
+    assert_eq!(b.keyframe_spans(&a, true, false), Some(vec![(Tick::from_seconds_f64(1.0), a.out_point)]));
+    let (a, b) = setup_keys(true, true);
+    assert_eq!(b.keyframe_spans(&a, true, false), Some(vec![(Tick::from_seconds_f64(0.0), a.out_point)]));
+}
+
+/// Spatial properties reach one key for explicit tangents (`spatial_auto = false`) and two keys
+/// when the adjacent boundary key uses `spatial_auto = true`.
+#[test]
+fn spatial_keyframe_spans_respect_spatial_auto() {
+    let setup_spatial = |spatial_auto: bool| {
+        let (p, cid) = project_with_layer();
+        let mut l = p.comp(cid).unwrap().layers[0].clone();
+        let keys: Vec<Keyframe> = [0.0, 1.0, 2.0]
+            .into_iter()
+            .zip([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 10.0, 0.0]])
+            .map(|(t, v)| {
+                let mut k = Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3(v));
+                k.spatial_auto = spatial_auto;
+                k
+            })
+            .collect();
+        l.props.prop_mut("transform/position").unwrap().keys = keys;
+        let mut edited = l.clone();
+        edited.props.prop_mut("transform/position").unwrap().keys[2].value = Value::Vec3([40.0, 20.0, 0.0]);
+        (l, edited)
+    };
+    let (a, b) = setup_spatial(false);
+    assert_eq!(b.keyframe_spans(&a, true, false), Some(vec![(Tick::from_seconds_f64(1.0), a.out_point)]));
+    let (a, b) = setup_spatial(true);
+    assert_eq!(b.keyframe_spans(&a, true, false), Some(vec![(Tick::from_seconds_f64(0.0), a.out_point)]));
 }
 
 /// The renderer reads some properties at other times: Position under Auto-Orient Along Path (a

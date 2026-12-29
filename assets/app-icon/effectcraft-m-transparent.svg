@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="tile-clip">
+      <rect width="1024" height="1024" rx="224" ry="224"/>
+    </clipPath>
+
+    <linearGradient id="b-mane-back" x1="146" y1="530" x2="548" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.46" stop-color="#9feef0"/>
+      <stop offset="1" stop-color="#009ea6"/>
+    </linearGradient>
+
+    <linearGradient id="b-left-lime" x1="138" y1="542" x2="262" y2="495" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f0ff00"/>
+      <stop offset="0.52" stop-color="#6b8028"/>
+      <stop offset="1" stop-color="#0c1522"/>
+    </linearGradient>
+
+    <linearGradient id="b-mane-blue" x1="205" y1="510" x2="345" y2="815" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0b101b"/>
+      <stop offset="0.45" stop-color="#004eff"/>
+      <stop offset="0.86" stop-color="#2b84ff"/>
+      <stop offset="1" stop-color="#cfffbc"/>
+    </linearGradient>
+
+    <linearGradient id="b-mane-front" x1="255" y1="490" x2="555" y2="865" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.42" stop-color="#dbf8f9"/>
+      <stop offset="0.78" stop-color="#48cdd3"/>
+      <stop offset="1" stop-color="#00a9b1"/>
+    </linearGradient>
+
+    <linearGradient id="b-neck-shadow" x1="435" y1="460" x2="565" y2="835" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#13161b"/>
+      <stop offset="0.46" stop-color="#53565c"/>
+      <stop offset="0.85" stop-color="#b4b8c2"/>
+      <stop offset="1" stop-color="#d4d8e1"/>
+    </linearGradient>
+
+    <linearGradient id="b-ear-blue" x1="560" y1="295" x2="645" y2="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0f1420"/>
+      <stop offset="0.58" stop-color="#004eff"/>
+      <stop offset="1" stop-color="#d2ffad"/>
+    </linearGradient>
+
+    <linearGradient id="b-horn-lit" x1="636" y1="308" x2="896" y2="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#00a9b1"/>
+      <stop offset="0.38" stop-color="#9feef1"/>
+      <stop offset="0.78" stop-color="#f2ffff"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+
+    <linearGradient id="b-horn-dark" x1="652" y1="354" x2="896" y2="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#12161e"/>
+      <stop offset="0.42" stop-color="#004eff"/>
+      <stop offset="0.80" stop-color="#45ddb8"/>
+      <stop offset="1" stop-color="#e8ff00"/>
+    </linearGradient>
+
+    <linearGradient id="b-face-cheek" x1="478" y1="322" x2="652" y2="572" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.62" stop-color="#eef0f6"/>
+      <stop offset="1" stop-color="#cdd1dc"/>
+    </linearGradient>
+
+    <linearGradient id="b-face-bridge" x1="580" y1="268" x2="818" y2="612" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.52" stop-color="#f0f2f7"/>
+      <stop offset="1" stop-color="#cbd0dc"/>
+    </linearGradient>
+
+    <linearGradient id="b-face-side" x1="600" y1="396" x2="796" y2="646" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#cfd3df"/>
+      <stop offset="0.50" stop-color="#e0e3ec"/>
+      <stop offset="1" stop-color="#b2b6c2"/>
+    </linearGradient>
+
+    <linearGradient id="b-jaw-shadow" x1="575" y1="540" x2="745" y2="645" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#171b21"/>
+      <stop offset="0.55" stop-color="#5d616b"/>
+      <stop offset="1" stop-color="#9ca0ac"/>
+    </linearGradient>
+
+    <linearGradient id="b-ear-front" x1="528" y1="312" x2="612" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#dcdfe7"/>
+      <stop offset="0.45" stop-color="#f8f9fc"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+
+    <clipPath id="b-horn-top-clip">
+      <polygon points="618,298 896,136 654,340"/>
+    </clipPath>
+    <clipPath id="b-head-clip">
+      <path d="M 526 314
+               C 554 274 584 264 592 266
+               L 672 346
+               L 708 398
+               L 808 552
+               C 822 576 818 608 794 628
+               C 768 648 724 654 700 632
+               L 660 580
+               L 578 556
+               C 528 564 494 544 476 502
+               C 452 444 468 366 526 314 Z"/>
+    </clipPath>
+  </defs>
+
+  <g>
+    <g id="Unicorn_Sculpted_Origami" transform="translate(4, 4)">
+      <!-- 01 Tucked electric-blue lower mane ribbon -->
+      <path id="mane-blue-under"
+        d="M 284 442 L 154 686 L 264 734 L 352 820 L 356 696 L 318 548 Z"
+        fill="url(#b-mane-blue)"/>
+      <path d="M 244 654 L 354 714 L 352 820 L 244 680 Z" fill="#0b101b" fill-opacity="0.45"/>
+
+      <!-- 02 Far-left lime-yellow reverse-fold triangle -->
+      <polygon points="140,544 268,452 212,562" fill="url(#b-left-lime)"/>
+
+      <!-- 03 Outer sweeping cyan-white mane ribbon -->
+      <path id="mane-outer"
+        d="M 140 544 C 218 378 338 242 544 228 L 534 292 C 378 318 286 410 214 522 Z"
+        fill="url(#b-mane-back)"/>
+
+      <!-- 04 Recessed charcoal -> silver inner neck shadow -->
+      <path id="neck-shadow"
+        d="M 484 366 C 414 454 416 588 492 710 L 560 874 C 588 806 580 738 540 658 C 510 598 510 540 538 496 Z"
+        fill="url(#b-neck-shadow)"/>
+
+      <!-- 05 Main front sweeping white -> cyan mane ribbon -->
+      <path id="mane-front"
+        d="M 538 264 C 358 298 258 438 240 660 C 318 688 416 830 560 874 C 516 742 464 624 446 544 C 428 462 454 388 532 326 Z"
+        fill="url(#b-mane-front)"/>
+      <!-- Smooth continuous inner bevel along front mane (no polygonal corner!) -->
+      <path d="M 526 322 C 424 404 374 514 386 648 C 398 734 468 814 560 874 C 516 742 464 624 446 544 C 428 462 454 388 526 322 Z"
+        fill="#008c96" fill-opacity="0.22"/>
+
+      <!-- 06 Back ear (cleanly spaced behind front ear and horn) -->
+      <path id="back-ear"
+        d="M 580 272 C 598 228 624 192 654 172 C 656 210 644 252 616 288 Z"
+        fill="url(#b-ear-blue)"/>
+
+      <!-- 07 Sculpted Folded-Paper Unicorn Horn (clipped facets, bold & crisp) -->
+      <g id="sculpted-horn">
+        <polygon points="648,332 896,136 680,364" fill="url(#b-horn-dark)"/>
+        <polygon points="618,298 896,136 654,340" fill="url(#b-horn-lit)"/>
+        <g clip-path="url(#b-horn-top-clip)">
+          <polygon points="676,256 718,298 750,274 708,236" fill="#0d2635" fill-opacity="0.28"/>
+          <polygon points="746,214 782,250 812,226 776,194" fill="#0d2635" fill-opacity="0.24"/>
+          <polygon points="810,178 840,206 864,186 834,162" fill="#0d2635" fill-opacity="0.18"/>
+        </g>
+        <line x1="652" y1="336" x2="896" y2="136" stroke="#ffffff" stroke-width="2.2" stroke-opacity="0.82" stroke-linecap="round"/>
+      </g>
+
+      <!-- 08 Jaw under-fold shadow -->
+      <polygon points="576,554 700,636 742,638 642,516" fill="url(#b-jaw-shadow)"/>
+
+      <!-- 09 Unified Crisp-Silhouette Geometric Origami Head (facets clipped inside clean outer contour!) -->
+      <g clip-path="url(#b-head-clip)">
+        <!-- Base silhouette fill (prevents any subpixel hairline seams!) -->
+        <rect x="440" y="250" width="400" height="420" fill="url(#b-face-side)"/>
+        <!-- Luminous cheek facet -->
+        <path d="M 526 306 L 594 260 L 614 378 L 664 494 L 610 568 L 460 568 L 452 340 Z"
+          fill="url(#b-face-cheek)"/>
+        <!-- Forehead & nose-bridge top lit facet -->
+        <path d="M 578 256 L 680 342 L 716 396 L 828 564 L 774 654 L 736 534 L 662 492 L 604 376 Z"
+          fill="url(#b-face-bridge)"/>
+        <!-- Crisp top-edge bridge highlight ribbon -->
+        <polygon points="588,262 678,344 714,398 824,562 794,578 684,414 646,360 568,284"
+          fill="#ffffff" fill-opacity="0.68"/>
+      </g>
+
+      <!-- 10 Front ear (curved white outer fold + cobalt inner hollow, seamless join to head) -->
+      <path id="front-ear-outer"
+        d="M 522 326 C 508 262 542 190 612 142 C 590 202 578 256 584 306 L 552 332 Z"
+        fill="url(#b-ear-front)"/>
+      <path id="front-ear-inner"
+        d="M 612 142 C 608 196 598 248 576 290 C 564 254 574 198 612 142 Z"
+        fill="url(#b-ear-blue)"/>
+    </g>
+  </g>
+</svg>

@@ -15,7 +15,7 @@ use super::{
     vec2,
 };
 use effectcraft_keyframe::{Keyframe, Value};
-use effectcraft_project::LayerId;
+use effectcraft_project::{LayerId, effect_masks};
 
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
 #[derive(Clone, Copy)]
@@ -23,6 +23,10 @@ pub(crate) struct EffectStack {
     pub adjustment: bool,
     pub limit: usize,
     pub origin: [f64; 2],
+    /// True when the input buffer was intentionally cropped to the visible Region of Interest
+    /// (+ stack margin) for a verified local-margin effect stack: skip re-expanding to the full
+    /// layer rectangle via `cover` / `align`.
+    pub roi_cropped: bool,
 }
 
 /// A footage layer's source as a shared decoded picture (see [`Renderer::footage_picture`]).
@@ -702,8 +706,11 @@ impl<'a> Renderer<'a> {
     /// collapsed 2D transform — or the visible part can't be bounded (see
     /// [`three_d::compose::visible_clip`]).
     pub(crate) fn raster_clip(&self, ctx: &EvalCtx, layer: &Layer) -> Option<kurbo::Rect> {
-        if self.whole_raster || !layer.is_3d() || !matches!(layer.source, LayerSource::Text | LayerSource::Shape) || self.outer.is_some() {
+        if self.whole_raster || !matches!(layer.source, LayerSource::Text | LayerSource::Shape) || self.outer.is_some() {
             return None;
+        }
+        if !layer.is_3d() {
+            return self.raster_clip_2d_roi(ctx, layer);
         }
         if (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
             || layer.masks().is_some_and(|m| !m.children.is_empty())
@@ -733,6 +740,196 @@ impl<'a> Renderer<'a> {
         // (Not cut to the content bounds: a stroke or a glyph's padding reaches past them.)
         let cells = kurbo::Rect::new(snap(v.x0, false), snap(v.y0, false), snap(v.x1, true), snap(v.y1, true));
         (cells.is_finite() && cells.intersect(b).area() <= b.area() * 0.5).then_some(cells)
+    }
+
+    /// The layer-space part of a 2D text or shape layer shown inside a viewer Region of Interest,
+    /// when clipping vector/glyph rasterisation saves work without affecting visible pixels.
+    fn raster_clip_2d_roi(&self, ctx: &EvalCtx, layer: &Layer) -> Option<kurbo::Rect> {
+        let (ox, oy, rw, rh) = self.roi_offset()?;
+        if self.depth > 0
+            || self.collapse3d.is_some()
+            || layer.switches.adjustment
+            || self.blurred(ctx, layer)
+            || styles::active(ctx, layer)
+            || layer.masks().is_some_and(|m| !m.children.is_empty())
+            || (matches!(layer.source, LayerSource::Text) && text::animator_blur(ctx, layer))
+        {
+            return None;
+        }
+        // Only clip when there are no effects, or every enabled video effect skips full-layer
+        // cover, has a finite local ROI margin, and leaves Compositing Options at full defaults.
+        let mut margin = 0.0f64;
+        if layer.switches.effects
+            && let Some(fx) = layer.effects()
+        {
+            for g in fx.groups().filter(|g| g.enabled) {
+                let GroupKind::Effect { effect } = &g.kind else { return None };
+                if effectcraft_effects::audio_fx::is_audio_effect(effect) {
+                    continue;
+                }
+                if !effect_masks::referenced(layer, g).is_empty()
+                    || g.prop(effectcraft_effects::EFFECT_OPACITY).is_some_and(|p| effectcraft_effects::effect_opacity(ctx.value(layer, p).as_f64()) < 1.0)
+                {
+                    return None;
+                }
+                let spec = effectcraft_effects::find(effect)?;
+                if !spec.skips_cover_for(|| self.effect_params(ctx, layer, g)) {
+                    return None;
+                }
+                let params = self.effect_params(ctx, layer, g);
+                margin += effectcraft_effects::roi_margin(effect, &params)?;
+            }
+        }
+        let s = self.opts.scale;
+        let (l2c, _) = ctx.layer_to_comp(layer);
+        let inv = (effectcraft_geom::Mat3::scale(vec2(s, s)) * l2c).inverse()?;
+        if !inv.is_affine() {
+            return None;
+        }
+        let corners = [
+            inv.apply(vec2(ox - 4.0, oy - 4.0)),
+            inv.apply(vec2(ox + rw as f64 + 4.0, oy - 4.0)),
+            inv.apply(vec2(ox + rw as f64 + 4.0, oy + rh as f64 + 4.0)),
+            inv.apply(vec2(ox - 4.0, oy + rh as f64 + 4.0)),
+        ];
+        if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        let v = kurbo::Rect::new(
+            corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min) - margin,
+            corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min) - margin,
+            corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) + margin,
+            corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) + margin,
+        );
+        let b = content_bounds(ctx, layer).map(|b| kurbo::Rect::new(b[0], b[1], b[2], b[3]))?;
+        if v.x0 <= b.x0 && v.y0 <= b.y0 && v.x1 >= b.x1 && v.y1 >= b.y1 {
+            return None;
+        }
+        let c = 2f64.powf(((v.width().max(v.height()) / 4.0).max(1.0)).log2().floor());
+        let snap = |val: f64, up: bool| if up { (val / c).ceil() * c } else { (val / c).floor() * c };
+        let cells = kurbo::Rect::new(snap(v.x0, false), snap(v.y0, false), snap(v.x1, true), snap(v.y1, true));
+        (cells.is_finite() && cells.intersect(b).area() <= b.area() * 0.75).then_some(cells)
+    }
+
+    /// Total conservative layer-pixel margin across all enabled video effects on `layer`.
+    /// Returns `Some(0.0)` when no video effects are enabled, or `None` if any enabled video
+    /// effect may sample arbitrarily far or depends on full-layer dimensions.
+    pub(crate) fn roi_stack_margin(&self, ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
+        if !layer.switches.effects {
+            return Some(0.0);
+        }
+        let mut total = 0.0f64;
+        for g in layer.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+            let GroupKind::Effect { effect } = &g.kind else { return None };
+            if effectcraft_effects::audio_fx::is_audio_effect(effect) {
+                continue;
+            }
+            let params = self.effect_params(ctx, layer, g);
+            total += effectcraft_effects::roi_margin(effect, &params)?;
+        }
+        Some(total)
+    }
+
+    /// Whether `layer` has at least one enabled video effect.
+    fn has_enabled_video_effects(&self, layer: &Layer) -> bool {
+        layer.switches.effects
+            && layer.effects().is_some_and(|fx| {
+                fx.groups()
+                    .filter(|g| g.enabled)
+                    .any(|g| matches!(&g.kind, GroupKind::Effect { effect } if !effectcraft_effects::audio_fx::is_audio_effect(effect)))
+            })
+    }
+
+    /// Layer-space ROI rectangle (expanded by the effect stack's total local margin) for a sized
+    /// 2D layer with enabled local-margin effects. `None` when ROI cropping is not applicable.
+    fn roi_effect_layer_rect(&self, ctx: &EvalCtx, layer: &Layer) -> Option<kurbo::Rect> {
+        let (ox, oy, rw, rh) = self.roi_offset()?;
+        if self.whole_raster
+            || self.depth > 0
+            || self.outer.is_some()
+            || self.collapse3d.is_some()
+            || layer.switches.three_d
+            || layer.switches.adjustment
+            || self.blurred(ctx, layer)
+            || styles::active(ctx, layer)
+            || !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Footage { .. } | LayerSource::Comp { .. })
+            || !self.has_enabled_video_effects(layer)
+        {
+            return None;
+        }
+        // Keep full buffers for effects with mask references or partial Effect Opacity.
+        if layer.effects().is_some_and(|fx| {
+            fx.groups().filter(|g| g.enabled).any(|g| {
+                !effect_masks::referenced(layer, g).is_empty()
+                    || g.prop(effectcraft_effects::EFFECT_OPACITY).is_some_and(|p| effectcraft_effects::effect_opacity(ctx.value(layer, p).as_f64()) < 1.0)
+            })
+        }) {
+            return None;
+        }
+        let margin = self.roi_stack_margin(ctx, layer)?;
+        let s = self.opts.scale;
+        let (l2c, _) = ctx.layer_to_comp(layer);
+        let inv = (effectcraft_geom::Mat3::scale(vec2(s, s)) * l2c).inverse()?;
+        if !inv.is_affine() {
+            return None;
+        }
+        let corners = [
+            inv.apply(vec2(ox - 4.0, oy - 4.0)),
+            inv.apply(vec2(ox + rw as f64 + 4.0, oy - 4.0)),
+            inv.apply(vec2(ox + rw as f64 + 4.0, oy + rh as f64 + 4.0)),
+            inv.apply(vec2(ox - 4.0, oy + rh as f64 + 4.0)),
+        ];
+        if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        let rect = kurbo::Rect::new(
+            corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min) - margin,
+            corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min) - margin,
+            corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) + margin,
+            corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) + margin,
+        );
+        rect.is_finite().then_some(rect)
+    }
+
+    /// Convert a layer-space ROI rectangle into an aligned pixel crop `(x, y, w, h)` inside a
+    /// buffer of size `(buf_w, buf_h)` with `offset` and `scale` (in layer space, or in effect
+    /// space shifted by `origin`). Returns `None` if cropping saves less than 25% of pixels.
+    fn crop_rect_for_buf(rect: kurbo::Rect, origin: [f64; 2], buf_w: u32, buf_h: u32, offset: [f64; 2], scale: f64) -> Option<(u32, u32, u32, u32)> {
+        if buf_w == 0 || buf_h == 0 || scale <= 0.0 || !scale.is_finite() {
+            return None;
+        }
+        let align = effectcraft_effects::GRID_ALIGN;
+        let px0 = (rect.x0 - origin[0]) * scale + offset[0];
+        let py0 = (rect.y0 - origin[1]) * scale + offset[1];
+        let px1 = (rect.x1 - origin[0]) * scale + offset[0];
+        let py1 = (rect.y1 - origin[1]) * scale + offset[1];
+        let cx0 = ((px0.floor() as i64).clamp(0, buf_w as i64) as u32) & !(align - 1);
+        let cy0 = ((py0.floor() as i64).clamp(0, buf_h as i64) as u32) & !(align - 1);
+        let cx1 = (px1.ceil() as i64).clamp(cx0 as i64, buf_w as i64) as u32;
+        let cy1 = (py1.ceil() as i64).clamp(cy0 as i64, buf_h as i64) as u32;
+        let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+        if cw == 0 || ch == 0 {
+            return Some((cx0, cy0, 0, 0));
+        }
+        let cropped_area = u64::from(cw) * u64::from(ch);
+        let full_area = u64::from(buf_w) * u64::from(buf_h);
+        (cropped_area <= full_area * 3 / 4).then_some((cx0, cy0, cw, ch))
+    }
+
+    /// ROI pixel crop `(x, y, w, h)` for a GPU-resident layer input in effect space (used by
+    /// `effectcraft-gpu`'s `draw_resident_fx`). `None` when the full buffer should be processed.
+    pub fn layer_roi_crop_effect_space(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        buf_w: u32,
+        buf_h: u32,
+        eff_offset: [f64; 2],
+        scale: f64,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let rect = self.roi_effect_layer_rect(ctx, layer)?;
+        let origin = ctx.effect_bounds(layer).1;
+        Self::crop_rect_for_buf(rect, origin, buf_w, buf_h, eff_offset, scale)
     }
 
     /// A layer content cache key that also names the part rasterised ([`Self::raster_clip`]).
@@ -919,15 +1116,52 @@ impl<'a> Renderer<'a> {
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
-        // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
+    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, blank: bool) {
+        // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first)
+        // and group-folder video effects applied to their isolated descendant span.
         let visible = self.visible_layers(ctx);
+        self.draw_layer_slice(ctx, &visible, 0, canvas, blank);
+    }
+
+    fn draw_layer_slice(&self, ctx: &EvalCtx<'a>, visible: &[&'a Layer], depth: usize, canvas: &mut Image, mut blank: bool) {
         let is_live_3d = |l: &Layer| l.is_3d() && !(self.opts.proxy != effectcraft_project::render_queue::ProxyUse::UseNone && l.active_proxy().is_some());
         let mut i = 0;
         while i < visible.len() {
+            let ancestors = crate::active_effect_groups(ctx.comp, visible[i]);
+            if let Some(&gid) = ancestors.get(depth) {
+                let mut j = i + 1;
+                while j < visible.len() && crate::active_effect_groups(ctx.comp, visible[j]).get(depth) == Some(&gid) {
+                    j += 1;
+                }
+                let mut iso = Image::new(canvas.width, canvas.height);
+                self.draw_layer_slice(ctx, &visible[i..j], depth + 1, &mut iso, true);
+                if let Some(folder) = ctx.comp.layer(gid) {
+                    let o = self.roi_offset().map(|(x, y, _, _)| [-x, -y]).unwrap_or([0.0; 2]);
+                    let mut buf = Buf { img: iso, offset: o, scale: self.opts.scale };
+                    if let Some(c) = self.pipe.from_blend() {
+                        color::convert(&mut buf.img, &c);
+                    }
+                    let mut adjusted = self.apply_effects(ctx, folder, buf, true);
+                    if let Some((dx, dy)) =
+                        effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (canvas.width, canvas.height))
+                    {
+                        adjusted.img = adjusted.img.crop(dx, dy, canvas.width, canvas.height);
+                    }
+                    if let Some(c) = self.pipe.to_blend() {
+                        color::convert(&mut adjusted.img, &c);
+                    }
+                    if adjusted.img.width == canvas.width && adjusted.img.height == canvas.height {
+                        canvas.blend_from(&adjusted.img, folder.blend_mode, 1.0, folder.id.0 as u32);
+                    }
+                    self.pipe.quantize(canvas);
+                }
+                i = j;
+                blank = false;
+                continue;
+            }
             if is_live_3d(visible[i]) {
-                let mut j = i;
-                while j < visible.len() && is_live_3d(visible[j]) {
+                let mut j = i + 1;
+                while j < visible.len() && is_live_3d(visible[j]) && crate::active_effect_groups(ctx.comp, visible[j]).len() == depth {
                     j += 1;
                 }
                 three_d::compose::draw_run(self, ctx, &visible[i..j], canvas);
@@ -964,7 +1198,16 @@ impl<'a> Renderer<'a> {
         // The comp below an adjustment layer is not in its layer space: it stays as it is.
         let origin = if adjustment { [0.0; 2] } else { ctx.effect_bounds(layer).1 };
         buf.rebase(origin);
-        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { adjustment, limit, origin }, timing);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { adjustment, limit, origin, roi_cropped: false }, timing);
+        out.rebase([-origin[0], -origin[1]]);
+        out
+    }
+
+    /// [`Self::apply_effects_timed`] on a layer buffer already cropped to the ROI + stack margin.
+    fn apply_effects_roi_timed(&self, ctx: &EvalCtx, layer: &Layer, mut buf: Buf, timing: Option<&mut Vec<(String, f64)>>) -> Buf {
+        let origin = ctx.effect_bounds(layer).1;
+        buf.rebase(origin);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { adjustment: false, limit: usize::MAX, origin, roi_cropped: true }, timing);
         out.rebase([-origin[0], -origin[1]]);
         out
     }
@@ -989,7 +1232,7 @@ impl<'a> Renderer<'a> {
         mut timing: Option<&mut Vec<(String, f64)>>,
         target: &mut dyn FxTarget,
     ) {
-        let EffectStack { adjustment, limit, origin } = stack;
+        let EffectStack { adjustment, limit, origin, roi_cropped } = stack;
         if !layer.switches.effects {
             return;
         }
@@ -1021,7 +1264,7 @@ impl<'a> Renderer<'a> {
                 _ => None,
             })
         };
-        if !adjustment && video().next().is_some() {
+        if !adjustment && !roi_cropped && video().next().is_some() {
             if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
@@ -1079,15 +1322,32 @@ impl<'a> Renderer<'a> {
             .filter(|(_, _, s)| !effectcraft_effects::audio_fx::is_audio_effect(s.id))
             .collect();
         let accel = self.active_accel();
+        // Compositing Options: Effect Opacity (0..1) and mask references mix an effect's result
+        // with its input on the CPU.
+        let opacity: Vec<f64> = stack
+            .iter()
+            .map(|(_, g, _)| g.prop(effectcraft_effects::EFFECT_OPACITY).map_or(1.0, |p| effectcraft_effects::effect_opacity(ctx.value(layer, p).as_f64())))
+            .collect();
+        let limited = |g: &effectcraft_project::PropGroup| !effect_masks::referenced(layer, g).is_empty();
+        let space = masks::StackSpace { comp_space: adjustment || ctx.effects_in_comp(layer), origin };
         let mut k = 0;
         while k < stack.len() {
             let (i, g, spec) = stack[k];
-            // A run of GPU effects goes to the accelerator in one go.
+            let op = opacity.get(k).copied().unwrap_or(1.0);
+            // A run of GPU effects goes to the accelerator in one go; an effect with partial
+            // Effect Opacity or mask references runs on the CPU, which blends it with its input.
             if let Some(a) = accel
                 && spec.gpu
                 && a.supports_effect(spec.id)
+                && op >= 1.0
+                && !limited(g)
             {
-                let run: Vec<_> = stack[k..].iter().take_while(|(_, _, s)| s.gpu && a.supports_effect(s.id)).collect();
+                let run: Vec<_> = stack[k..]
+                    .iter()
+                    .zip(&opacity[k..])
+                    .take_while(|((_, g, s), op)| s.gpu && a.supports_effect(s.id) && **op >= 1.0 && !limited(g))
+                    .map(|(e, _)| e)
+                    .collect();
                 let params: Vec<Params> = run.iter().map(|(_, g, _)| self.effect_params(ctx, layer, g)).collect();
                 let hosts: Vec<_> = run.iter().map(|(i, _, _)| FxHost { index: *i, ..host }).collect();
                 let steps: Vec<FxStep> = run
@@ -1117,13 +1377,27 @@ impl<'a> Renderer<'a> {
                 }
             }
             k += 1;
+            // At 0 % the effect leaves its input as it is (with or without mask references).
+            if op <= 0.0 {
+                continue;
+            }
             let params = self.effect_params(ctx, layer, g);
             let host = FxHost { index: i, ..host };
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             let t0 = web_time::Instant::now();
             target.cpu(&mut |buf| {
+                let needs_blend = op < 1.0 || limited(g);
+                let input = needs_blend.then(|| buf.clone());
                 let mut buf = effectcraft_effects::apply(spec, &ectx, buf);
+                if let Some(input) = input {
+                    if op < 1.0 {
+                        buf = effectcraft_effects::blend_with_input(&input, buf, op);
+                    }
+                    if limited(g) {
+                        buf = masks::limit_effect(ctx, layer, g, space, input, buf, self.mask_blur(ctx, layer));
+                    }
+                }
                 // 8/16 bpc effects write integer pixels.
                 self.pipe.quantize(&mut buf.img);
                 buf
@@ -1896,25 +2170,59 @@ impl<'a> Renderer<'a> {
         layer: &Layer,
         mut timing: Option<&mut LayerTiming>,
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
-        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
-        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
-        if let Some((b, files)) = self.cached(key) {
+        let base_key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
+        let full_key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, base_key));
+        if let Some((b, files)) = self.cached(full_key) {
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;
             }
-            return Some((b, key, files));
+            return Some((b, full_key, files));
+        }
+        // When a top-level ROI is active and the layer's effect stack has a known finite margin,
+        // crop the source buffer to the visible ROI (+ margin) before running effects.
+        let roi_rect = self.roi_effect_layer_rect(ctx, layer).map(|r| {
+            let snap = |v: f64, up: bool| if up { (v / 32.0).ceil() * 32.0 } else { (v / 32.0).floor() * 32.0 };
+            kurbo::Rect::new(snap(r.x0, false), snap(r.y0, false), snap(r.x1, true), snap(r.y1, true))
+        });
+        let roi_key = roi_rect.and_then(|r| full_key.map(|k| raster_clip_key(k, r)));
+        if let Some((b, files)) = self.cached(roi_key) {
+            if let Some(t) = timing.as_deref_mut() {
+                t.cached = true;
+            }
+            return Some((b, roi_key, files));
         }
         // A footage layer read in part (a region of interest, #3271) isn't kept: its key names
         // the whole layer (a whole buffer kept before is used above).
-        let key = key.filter(|_| !self.reads_footage_rows(ctx, layer));
-        let (buf, files) = self.recorded(key, |r| {
+        let reads_rows = self.reads_footage_rows(ctx, layer);
+        let record_key = if reads_rows { None } else { roi_key.or(full_key) };
+        let mut did_crop = false;
+        let (buf, files) = self.recorded(record_key, |r| {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
-            let buf = r.effect_source(ctx, layer)?;
+            let mut buf = r.effect_source(ctx, layer)?;
+            if let Some(rect) = roi_rect
+                && let Some((cx, cy, cw, ch)) = Self::crop_rect_for_buf(rect, [0.0; 2], buf.img.width, buf.img.height, buf.offset, buf.scale)
+            {
+                did_crop = true;
+                if cw == 0 || ch == 0 {
+                    return Some(Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: buf.scale });
+                }
+                buf.img = buf.img.crop(cx as i64, cy as i64, cw, ch);
+                buf.offset[0] -= cx as f64;
+                buf.offset[1] -= cy as f64;
+                return Some(r.apply_effects_roi_timed(ctx, layer, buf, timing.map(|t| &mut t.effects)));
+            }
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
-        let (buf, files) = self.keep(key, Arc::new(buf?), &files);
-        Some((buf, key, files))
+        let store_key = if reads_rows {
+            None
+        } else if did_crop {
+            roi_key
+        } else {
+            full_key
+        };
+        let (buf, files) = self.keep(store_key, Arc::new(buf?), &files);
+        Some((buf, store_key, files))
     }
 
     /// Whether [`Self::layer_input`] of `layer` (through its first `effects` effects) is kept in the
@@ -1937,6 +2245,38 @@ impl<'a> Renderer<'a> {
     pub fn layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
         // The Layer panel, analysis tools and effect inputs read the whole layer, not the viewport.
         Renderer { whole_raster: true, ..*self }.whole_layer_input(ctx, layer, effects)
+    }
+
+    /// An effect's input pixels at the context time, including adjustment layers (for which it
+    /// composites the visible layers below before running the layer's first `effects` effects).
+    pub fn effect_input(&self, ctx: &EvalCtx<'a>, layer: &Layer, effects: usize) -> Option<Buf> {
+        if !layer.switches.adjustment {
+            return self.layer_input(ctx, layer, effects).map(|b| (*b).clone());
+        }
+        let pos = ctx.comp.layers.iter().position(|l| l.id == layer.id)?;
+        let any_solo = ctx.comp.any_solo();
+        let below: Vec<&'a Layer> = ctx
+            .comp
+            .layers
+            .iter()
+            .skip(pos + 1)
+            .rev()
+            .filter(|l| {
+                l.is_active_at(ctx.time)
+                    && ctx.comp.layer_has_video(l)
+                    && !l.environment
+                    && (!any_solo || ctx.comp.effective_solo(l))
+                    && (self.opts.guides || !l.switches.guide)
+            })
+            .collect();
+        let (w, h) = frame_size(ctx.comp.width, ctx.comp.height, self.opts.scale);
+        let mut canvas = Image::new(w, h);
+        self.draw_layer_slice(ctx, &below, 0, &mut canvas, true);
+        if let Some(c) = self.pipe.from_blend() {
+            color::convert(&mut canvas, &c);
+        }
+        let buf = Buf { img: canvas, offset: [0.0; 2], scale: self.opts.scale };
+        if effects > 0 { Some(self.apply_effects_timed(ctx, layer, buf, true, effects, None)) } else { Some(buf) }
     }
 
     /// The layer cache key [`Self::whole_layer_input`] keeps its buffer under, `None` when the
@@ -1963,7 +2303,7 @@ impl<'a> Renderer<'a> {
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
-                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { adjustment: false, limit: effects, origin }, None);
+                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { adjustment: false, limit: effects, origin, roi_cropped: false }, None);
             }
             Some(buf)
         });
@@ -2002,4 +2342,95 @@ fn comp_reads_pixels(ctx: &EvalCtx) -> bool {
 /// clips cannot collide with another cell or the empty behind-camera raster.
 pub(crate) fn raster_clip_key(key: u64, clip: kurbo::Rect) -> u64 {
     [clip.x0, clip.y0, clip.x1, clip.y1].iter().fold(cache::derive(key, 0xc11b), |key, coordinate| cache::derive(key, coordinate.to_bits()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoFootage;
+    use effectcraft_project::build;
+    use effectcraft_project::build::Ids;
+
+    #[test]
+    fn group_folder_video_solo_and_effects_affect_children_only() {
+        let mut project = Project::default();
+        let bg_solid = project.add_item(
+            "BG",
+            effectcraft_color::Label::None,
+            None,
+            ItemKind::Solid(effectcraft_project::Solid { width: 64, height: 64, color: [1.0, 0.0, 0.0], pixel_aspect: 1.0 }),
+        );
+        let fg_solid = project.add_item(
+            "FG",
+            effectcraft_color::Label::None,
+            None,
+            ItemKind::Solid(effectcraft_project::Solid { width: 16, height: 16, color: [0.0, 1.0, 0.0], pixel_aspect: 1.0 }),
+        );
+        let comp_snap = Comp::new(64, 64, FrameRate::from_f64(30.0), Tick::from_seconds_f64(1.0));
+        let bg = build::layer(&mut project, &comp_snap, "BG", LayerSource::Solid { item: bg_solid }, (64, 64), None);
+        let mut fg = build::layer(&mut project, &comp_snap, "FG", LayerSource::Solid { item: fg_solid }, (16, 16), None);
+        let mut grp = build::layer(&mut project, &comp_snap, "Group 1", LayerSource::Null, (64, 64), None);
+        grp.group_folder = true;
+        fg.group_id = Some(grp.id);
+        let grp_id = grp.id;
+        let cid = project.add_item("Main", effectcraft_color::Label::None, None, ItemKind::Comp(Arc::new(comp_snap)));
+
+        if let Some(comp) = project.comp_mut(cid) {
+            comp.layers.push(grp);
+            comp.layers.push(fg);
+            comp.layers.push(bg);
+        }
+
+        let render_px = |p: &Project, x: u32, y: u32| -> [f32; 4] {
+            let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+            let img = r.comp_frame(cid, Tick::ZERO);
+            img.get(i64::from(x), i64::from(y))
+        };
+
+        // Baseline: BG red at (2, 2), FG green at (32, 32).
+        let bg0 = render_px(&project, 2, 2);
+        let fg0 = render_px(&project, 32, 32);
+        assert!(bg0[0] > 0.9 && bg0[1] < 0.1, "bg0={bg0:?}");
+        assert!(fg0[1] > 0.9 && fg0[0] < 0.1, "fg0={fg0:?}");
+
+        // Eye off on folder hides FG while leaving BG visible.
+        if let Some(g) = project.comp_mut(cid).and_then(|c| c.layer_mut(grp_id)) {
+            g.switches.video = false;
+        }
+        let bg_eye = render_px(&project, 2, 2);
+        let fg_eye = render_px(&project, 32, 32);
+        assert!(bg_eye[0] > 0.9 && bg_eye[1] < 0.1, "bg_eye={bg_eye:?}");
+        assert!(fg_eye[0] > 0.9 && fg_eye[1] < 0.1, "fg_eye={fg_eye:?}");
+
+        // Eye back on + Solo on folder shows FG and hides BG.
+        if let Some(g) = project.comp_mut(cid).and_then(|c| c.layer_mut(grp_id)) {
+            g.switches.video = true;
+            g.switches.solo = true;
+        }
+        let bg_solo = render_px(&project, 2, 2);
+        let fg_solo = render_px(&project, 32, 32);
+        assert!(bg_solo[3] < 0.05, "bg_solo={bg_solo:?}");
+        assert!(fg_solo[1] > 0.9 && fg_solo[3] > 0.9, "fg_solo={fg_solo:?}");
+
+        // Solo off, apply Invert effect on folder: FG changes, BG outside FG stays red.
+        let inv = effectcraft_effects::lookup("Invert").expect("invert effect exists");
+        let mut next = project.next_id;
+        let inst = effectcraft_effects::instantiate(inv, &mut Ids(&mut next), "Invert", [64.0, 64.0]);
+        project.next_id = next;
+        if let Some(g) = project.comp_mut(cid).and_then(|c| c.layer_mut(grp_id)) {
+            g.switches.solo = false;
+            g.props.sub_mut("effects").unwrap().children.push(inst.into());
+        }
+        let bg_fx = render_px(&project, 2, 2);
+        let fg_fx = render_px(&project, 32, 32);
+        assert!(bg_fx[0] > 0.9 && bg_fx[1] < 0.1, "bg_fx should stay red: {bg_fx:?}");
+        assert!(fg_fx[0] > 0.9 && fg_fx[1] < 0.1 && fg_fx[2] > 0.9, "fg_fx should be inverted to magenta: {fg_fx:?}");
+
+        // FX switch off on folder restores unmodified green FG.
+        if let Some(g) = project.comp_mut(cid).and_then(|c| c.layer_mut(grp_id)) {
+            g.switches.effects = false;
+        }
+        let fg_fx_off = render_px(&project, 32, 32);
+        assert!(fg_fx_off[1] > 0.9 && fg_fx_off[0] < 0.1, "fg_fx_off should be green again: {fg_fx_off:?}");
+    }
 }

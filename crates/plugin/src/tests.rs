@@ -807,3 +807,72 @@ fn wasm_simd_and_parallel_row_bands_render_accurately() {
         assert!((got - want).abs() < 1e-6, "row {y}: got {got}, want {want}");
     }
 }
+
+#[test]
+fn wasm_ec_cache_imports_reuse_pool_across_undeclared_param_change() {
+    use effectcraft_effects::plugin::{PluginFrame, PluginParams};
+
+    let manifest = r#"{"api":1,"id":"org.test.wasm.cache-pool","name":"Cache Pool","category":"Test Plug-ins","version":"1.0","cache":{"mode":"stateless","pools":[{"name":"depth","params":["quality"],"dependsOnInput":true,"dependsOnTime":false,"perInstance":true}]},"params":[{"id":"quality","name":"Quality","type":"slider","default":1,"min":0,"max":4},{"id":"grade","name":"Grade","type":"slider","default":0,"min":0,"max":10}]}"#;
+    let m_len = manifest.len();
+    let m_esc = manifest.replace('\\', "\\\\").replace('"', "\\\"");
+    // On cache miss for pool "depth", stores pixel[0].r = grade + 1.0 (4 bytes) into the pool.
+    // On cache hit, reads that stored f32 instead of recomputing, so changing undeclared `grade`
+    // keeps returning the cached value, whereas changing declared `quality` misses and recomputes.
+    let wat = format!(
+        r#"(module
+  (import "ec_cache" "derive_key" (func $derive (param i32 i32 i32 i32 i32) (result i32)))
+  (import "ec_cache" "get" (func $get (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "ec_cache" "put" (func $put (param i32 i32 i32 i32 i32 i32 i64) (result i32)))
+  (memory (export "memory") 4)
+  (data (i32.const 16) "{m_esc}")
+  (data (i32.const 2048) "depth")
+  (func (export "ec_api_version") (result i32) i32.const 1)
+  (func (export "ec_manifest_ptr") (result i32) i32.const 16)
+  (func (export "ec_manifest_len") (result i32) i32.const {m_len})
+  (func (export "ec_alloc") (param $n i32) (result i32) i32.const 8192)
+  (func (export "ec_render") (param $px i32) (param $w i32) (param $h i32) (param $params i32) (param $np i32) (param $t f64) (param $s f64) (result i32)
+    (local $val f32)
+    ;; derive_key("depth", "", out=3000)
+    (drop (call $derive (i32.const 2048) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 3000)))
+    ;; get("depth", key=3000, out=3100, cap=4)
+    (if (i32.eq (call $get (i32.const 2048) (i32.const 5) (i32.const 3000) (i32.const 16) (i32.const 3100) (i32.const 4)) (i32.const 4))
+      (then
+        (local.set $val (f32.load (i32.const 3100)))
+      )
+      (else
+        ;; Compute val = grade + 1.0 (grade is params[1])
+        (local.set $val (f32.demote_f64 (f64.add (f64.load (i32.add (local.get $params) (i32.const 8))) (f64.const 1.0))))
+        (f32.store (i32.const 3100) (local.get $val))
+        (drop (call $put (i32.const 2048) (i32.const 5) (i32.const 3000) (i32.const 16) (i32.const 3100) (i32.const 4) (i64.const 1000)))
+      )
+    )
+    (f32.store (local.get $px) (local.get $val))
+    i32.const 0
+  )
+)"#
+    );
+
+    let spec = load_wasm(wat.as_bytes(), "cache_pool.wat").unwrap();
+    let plugin = effectcraft_effects::plugin::plugin(spec.id).unwrap();
+    let m = plugin.manifest().clone();
+    assert!(!effectcraft_effects::plugin::reads_other_times(spec.id));
+    assert_eq!(effectcraft_project::plugin_temporal_radius(spec.id), Some(0));
+
+    let host = Host { time: 0.0, fps: 30.0, prev: None, next: None };
+    let run = |r: f32, quality: f64, grade: f64| -> f32 {
+        let mut frame_px = vec![[r, 0.25, 0.25, 1.0]];
+        let params = PluginParams { manifest: &m, flat: &[quality, grade], texts: &[] };
+        let mut frame = PluginFrame { width: 1, height: 1, pixels: &mut frame_px, scale: 1.0, origin: [0.0; 2], layer_size: [1.0, 1.0] };
+        plugin.render_v2(&mut frame, &params, 0.0, &host).unwrap();
+        frame_px[0][0]
+    };
+
+    // First call stores 2.0 (grade=1.0 + 1.0).
+    assert!((run(0.25, 1.0, 1.0) - 2.0).abs() < 1e-6);
+    // Changing undeclared `grade` hits cache and keeps returning 2.0.
+    assert!((run(0.25, 1.0, 7.0) - 2.0).abs() < 1e-6);
+    // Changing declared `quality` misses cache and computes 8.0 (grade=7.0 + 1.0).
+    assert!((run(0.25, 2.0, 7.0) - 8.0).abs() < 1e-6);
+    // Changing input pixels also misses cache.
+    assert!((run(0.75, 2.0, 9.0) - 10.0).abs() < 1e-6);
+}

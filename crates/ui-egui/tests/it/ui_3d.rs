@@ -303,3 +303,57 @@ fn a_gizmo_arrow_wins_over_the_box_handle_under_it() {
     assert!((p1[0] - p0[0] - 30.0).abs() < 1e-6, "moved 30 px along x: {p0:?} -> {p1:?}");
     assert_eq!(&p1[1..], &p0[1..]);
 }
+
+#[test]
+fn blender_layer_has_xy_xyz_gizmo_and_timeline_live_icon() {
+    use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let fake_blend = dir.path().join("hero.blend");
+    std::fs::write(&fake_blend, b"BLENDER-v500").unwrap();
+
+    let mut s = Session::default();
+    let cid_u64 =
+        s.execute("comp.new", json!({"name": "Bl", "width": 640, "height": 360, "duration": 2, "renderer": "blender3d"})).unwrap()["comp"].as_u64().unwrap();
+    let _ = cid_u64;
+    let solid = s.execute("layer.newSolid", json!({"color": "#888888", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let item_id = s
+        .edit("Add Blend Footage", None, |proj, _| {
+            let f = Footage {
+                path: fake_blend.to_string_lossy().into_owned(),
+                kind: FootageKind::Blender,
+                width: 640,
+                height: 360,
+                has_video: true,
+                ..Default::default()
+            };
+            let id = proj.add_item("hero.blend", effectcraft_color::Label::Aqua, None, ItemKind::Footage(f));
+            Ok(id.0)
+        })
+        .unwrap();
+    let bl = s.execute("layer.newBlender", json!({"item": item_id})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [bl]})).unwrap();
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    settle(&mut h);
+
+    // Timeline: Blender Live icon appears to the right of Auto Proxy on the Blender layer only.
+    let bl_live = h.state().auto.find(&format!("timeline.layer.{bl}.blenderLive")).expect("blenderLive button registered");
+    let bl_lock = h.state().auto.find(&format!("timeline.layer.{bl}.lock")).expect("lock switch registered");
+    assert!(bl_live.rect[0] > bl_lock.rect[0] + 18.0, "blenderLive icon sits past lock and proxy slot");
+    assert!(h.state().auto.find(&format!("timeline.layer.{solid}.blenderLive")).is_none(), "non-Blender layer has no blenderLive icon");
+
+    // Viewer: Blender layer exposes XY center move dot + local X/Y/Z axis arrows.
+    let xy = centre(&h, &format!("viewer.gizmo.{bl}.xy"));
+    let _ = centre(&h, &format!("viewer.gizmo.{bl}.x"));
+    let _ = centre(&h, &format!("viewer.gizmo.{bl}.y"));
+    let _ = centre(&h, &format!("viewer.gizmo.{bl}.z"));
+
+    let p0 = transform(&mut h, bl, "position");
+    drag(&mut h, xy, xy + egui::vec2(32.0, 18.0));
+    let p1 = transform(&mut h, bl, "position");
+    assert!((p1[0] - p0[0]).abs() > 10.0 && (p1[1] - p0[1]).abs() > 5.0, "XY dot drag moves layer in X and Y: {p0:?} -> {p1:?}");
+}

@@ -501,6 +501,11 @@ fn scene_lights(ctx: &EvalCtx) -> Vec<LightState> {
     if ctx.comp.draft_3d { vec![] } else { lights_at(ctx) }
 }
 
+/// Whether any layer in `run` carries a per-group renderer override or layer-order 3D flag.
+pub(crate) fn has_group_3d_overrides(ctx: &EvalCtx, run: &[&Layer]) -> bool {
+    run.iter().any(|l| ctx.comp.effective_renderer_for(l) != ctx.comp.renderer || ctx.comp.is_layer_order_3d_for(l))
+}
+
 /// Draw a run of consecutive 3D layers (bottom-to-top order) into `canvas`.
 pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image) {
     // Environment background layers: an infinitely distant sky behind the rest of the run.
@@ -522,6 +527,37 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
     if run.is_empty() {
         return;
     }
+    // Partition into contiguous sub-runs respecting per-group renderer overrides and layer-order
+    // 3D compositing (bottom-to-top stack order while sharing the composition's camera & space).
+    if has_group_3d_overrides(ctx, run) {
+        let base_renderer = r.collapse3d.map_or(ctx.comp, |c| c.parent.comp).renderer;
+        let eff_of = |l: &Layer| {
+            let own = ctx.comp.effective_renderer_for(l);
+            if own == ctx.comp.renderer { base_renderer } else { own }
+        };
+        let mut i = 0;
+        while i < run.len() {
+            let eff = eff_of(run[i]);
+            let lo = ctx.comp.is_layer_order_3d_for(run[i]);
+            let j = if lo {
+                i + 1
+            } else {
+                let mut k = i + 1;
+                while k < run.len() && !ctx.comp.is_layer_order_3d_for(run[k]) && eff_of(run[k]) == eff {
+                    k += 1;
+                }
+                k
+            };
+            let sub = &run[i..j];
+            match eff {
+                effectcraft_project::Renderer::Blender3D => super::blender::draw_run(r, ctx, sub, canvas),
+                effectcraft_project::Renderer::Advanced3D => super::adv::draw_run(r, ctx, sub, canvas),
+                effectcraft_project::Renderer::Classic3D => draw_classic_run(r, ctx, sub, canvas),
+            }
+            i = j;
+        }
+        return;
+    }
     // Unified Blender 3D comps (strictly gated on Renderer::Blender3D).
     if super::blender::active(r, ctx) {
         super::blender::draw_run(r, ctx, run, canvas);
@@ -533,6 +569,11 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         super::adv::draw_run(r, ctx, run, canvas);
         return;
     }
+    draw_classic_run(r, ctx, run, canvas);
+}
+
+/// Draw a Classic 3D run (depth-sorted planes sharing the comp camera and lights).
+pub(crate) fn draw_classic_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut Image) {
     let out = (canvas.width, canvas.height);
     let g = gather(r, ctx, run, out);
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
@@ -582,7 +623,7 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             .layers
             .as_arcs()
             .par_iter()
-            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run.contains(&l.id) && !l.switches.adjustment)
+            .filter(|l| l.switches.three_d && ctx.comp.layer_has_video(l) && l.is_active_at(ctx.time) && !in_run.contains(&l.id) && !l.switches.adjustment)
             .filter(|l| Material::of(ctx, l).casts_shadows != 0)
             .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false))
             .collect();
@@ -605,7 +646,13 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
         .layers
         .iter()
         .rev()
-        .filter(|l| l.is_active_at(t) && l.has_video() && !l.switches.adjustment && (!any_solo || l.switches.solo) && (sub.opts.guides || !l.switches.guide))
+        .filter(|l| {
+            l.is_active_at(t)
+                && nc.layer_has_video(l)
+                && !l.switches.adjustment
+                && (!any_solo || nc.effective_solo(l))
+                && (sub.opts.guides || !l.switches.guide)
+        })
         .collect();
     let mut items = Vec::new();
     for (k, l) in nested.into_iter().enumerate() {
@@ -906,7 +953,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     if run.is_empty() || run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe) {
         return None;
     }
-    if super::blender::active(r, ctx) || super::adv::active(r, ctx) {
+    if super::blender::active(r, ctx) || super::adv::active(r, ctx) || has_group_3d_overrides(ctx, run) {
         return None;
     }
     // Depth of field is left to the accelerator (its blur runs where the planes are drawn).
@@ -1123,7 +1170,11 @@ pub(crate) fn environment_rotation(ctx: &EvalCtx) -> f32 {
     ctx.comp
         .layers
         .iter()
-        .find(|l| matches!(l.source, effectcraft_project::LayerSource::Light { kind: LightKind::Environment }) && l.is_active_at(ctx.time))
+        .find(|l| {
+            matches!(l.source, effectcraft_project::LayerSource::Light { kind: LightKind::Environment })
+                && ctx.comp.effective_video(l)
+                && l.is_active_at(ctx.time)
+        })
         .and_then(|l| l.props.sub("lightOptions").map(|g| ctx.f(l, g, "rotation", 0.0)))
         .unwrap_or(0.0)
         .to_radians() as f32

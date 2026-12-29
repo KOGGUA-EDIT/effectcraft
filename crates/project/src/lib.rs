@@ -9,6 +9,7 @@
 pub mod ae_order;
 pub mod build;
 pub mod dolby_vision;
+pub mod effect_masks;
 pub mod essential;
 mod file_check;
 pub mod limits;
@@ -48,8 +49,8 @@ pub use footage::{
 pub use item::NO_LAYER;
 pub use item::{Heard, Item, ItemId, ItemKind, LayerId};
 pub use layer::{
-    AutoOrient, FrameBlend, Layer, LayerProxy, LayerSource, LightKind, MatteKind, PrimitiveKind, Quality, Sampling, Switches, TrackMatte, is_audio_effect,
-    reads_other_frames, text_layer_name,
+    AutoOrient, FrameBlend, Layer, LayerProxy, LayerSource, LightKind, MatteKind, PluginTemporalRadiusFn, PrimitiveKind, Quality, Sampling, Switches,
+    TrackMatte, is_audio_effect, plugin_temporal_radius, reads_other_frames, set_plugin_temporal_radius, text_layer_name,
 };
 pub use layers::Layers;
 pub use reach::{ExprReach, PixelReach, expression_reach};

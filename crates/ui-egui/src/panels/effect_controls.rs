@@ -37,6 +37,7 @@ use crate::{EffectcraftApp, widgets};
 
 mod common;
 mod custom_ui;
+mod editor_sessions;
 mod editors;
 mod panel;
 mod rows;
@@ -45,6 +46,7 @@ mod viewer;
 pub use common::{choose_files_after_apply, reveal_applied, set_lock};
 pub(crate) use common::{gesture_key, scope_lock, shown_layer_id};
 pub(crate) use custom_ui::draw_popouts;
+pub(crate) use editor_sessions::{EditorSessions, poll_editor_sessions};
 pub(crate) use panel::handle_arrow_key;
 pub use panel::{show, start_rename};
 pub(crate) use rows::toggle_pick;

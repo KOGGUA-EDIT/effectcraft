@@ -49,6 +49,7 @@ fn manifest() -> PluginManifest {
         description: String::new(),
         overlay: false,
         margin: 0,
+        cache: Default::default(),
         params,
     }
 }

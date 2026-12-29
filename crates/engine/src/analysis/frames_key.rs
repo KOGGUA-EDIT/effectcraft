@@ -25,7 +25,7 @@ use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, Shape
 use effectcraft_project::{
     AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId,
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
-    essential, styles::GlobalLight,
+    effect_masks, essential, styles::GlobalLight,
 };
 use effectcraft_render::FloatCurve;
 use effectcraft_render::color::Pipe;
@@ -370,6 +370,15 @@ impl Text {
         self.tick("out", layer.out_point);
         self.tick("start", layer.start_time);
         self.num("stretch", layer.stretch);
+        if let Some(gid) = layer.group_id {
+            self.field("groupId", gid.0);
+        }
+        if let Some(r) = layer.group_renderer {
+            self.field("groupRenderer", format!("{r:?}"));
+        }
+        if layer.group_layer_order_3d {
+            self.word("groupLayerOrder3d");
+        }
         self.opt("timeRemap", layer.props.get("timeRemap"), |t, pr| t.property(pr));
         self.opt("compRate", p.comp(comp).map(|c| &c.frame_rate), |t, r| t.rate("rate", *r));
     }
@@ -474,6 +483,7 @@ impl Text {
             LayerSource::Solid { item } => self.field("solid", item.0),
             LayerSource::Model { item } => self.field("model", item.0),
             LayerSource::Blender { item } => self.field("blender", item.0),
+            LayerSource::BlenderSettings => self.word("blender_settings"),
             LayerSource::Text => self.word("text"),
             LayerSource::Shape => self.word("shape"),
             LayerSource::Null => self.word("null"),
@@ -484,6 +494,7 @@ impl Text {
                     LightKind::Parallel => "parallel",
                     LightKind::Spot => "spot",
                     LightKind::Point => "point",
+                    LightKind::Area => "area",
                     LightKind::Ambient => "ambient",
                     LightKind::Environment => "environment",
                 },
@@ -679,6 +690,10 @@ impl Text {
         if let Some(m) = layer.masks() {
             self.word("masks");
             self.group(m, 0);
+            // (those that belong to effects don't cut the layer)
+            for released in effect_masks::released(layer) {
+                self.field("released", m.groups().position(|g| g.uid == released).unwrap_or_default());
+            }
         }
         if let Some(fx) = layer.effects() {
             self.word("effects");
@@ -803,8 +818,26 @@ impl Text {
             environment,
             environment_background,
             proxy,
+            group_folder,
+            group_collapsed: _,
+            group_id,
+            group_renderer,
+            group_layer_order_3d,
+            pinned_top: _,
             props,
         } = l;
+        if *group_folder {
+            self.word("groupFolder");
+        }
+        if let Some(gid) = group_id {
+            self.field("groupId", gid.0);
+        }
+        if let Some(r) = group_renderer {
+            self.field("groupRenderer", format!("{r:?}"));
+        }
+        if *group_layer_order_3d {
+            self.word("groupLayerOrder3d");
+        }
         if let Some(px) = proxy.as_deref().filter(|px| px.enabled) {
             self.str("proxy", &px.footage.path);
             self.field("proxyIn", px.in_point.0 as u64);
@@ -938,8 +971,22 @@ impl Text {
         // Expressions read the name (`thisProperty.name`) and seed `random`/`wiggle` with the
         // uid: the uid is written for a property with an expression. UI hints and the 2D/3D-only
         // and hold-only flags say where and how it can be edited, not what it evaluates to.
-        let Property { uid, match_id, name, value, keys, expr, ui: _, spatial, hold_only: _, three_d_only: _, two_d_only: _, shown_dims: _, static_only: _ } =
-            pr;
+        let Property {
+            uid,
+            match_id,
+            name,
+            value,
+            keys,
+            expr,
+            ui: _,
+            spatial,
+            hold_only: _,
+            three_d_only: _,
+            two_d_only: _,
+            shown_dims: _,
+            static_only: _,
+            value_scale,
+        } = pr;
         self.str("prop", match_id);
         self.str("name", name);
         if expr.is_some() {
@@ -947,6 +994,7 @@ impl Text {
         }
         self.value(value);
         self.field("spatial", spatial);
+        self.opt("valueScale", value_scale.as_ref(), |t, s| t.num("scale", *s));
         for k in keys {
             self.keyframe(k);
         }

@@ -18,6 +18,7 @@ use crate::{EngineError, Result, Session, cmd};
 
 mod contents;
 pub(crate) mod create;
+pub(crate) mod groups;
 mod parent;
 mod replace;
 mod select;
@@ -29,6 +30,7 @@ pub(super) use contents::default_shape_item;
 use contents::{add_mask, add_shape_item, mask_props, set_text};
 use create::{add_item, new_adjustment, new_null, new_shape, new_solid, new_text};
 pub(crate) use create::{color_p, fit_span, index_p, insert_layer, insert_layer_at, new_layer_span, place, position_p, show_span};
+use groups::{group_layers, group_settings, new_group, toggle_group_collapse, ungroup_layers};
 pub(crate) use parent::parent_fixes;
 use parent::set_parent;
 use replace::{has_replace_source, replace_source};
@@ -69,6 +71,35 @@ pub fn specs() -> Vec<CommandSpec> {
             new_shape
         ),
         cmd!("layer.newAdjustment", "Adjustment Layer", ["Layer", "New"], Some("Cmd+Alt+Y"), "{name?}", has_comp, new_adjustment),
+        cmd!(
+            "layer.newGroup",
+            "Group Folder",
+            ["Layer", "New"],
+            None,
+            "{name?, renderer?: inherit|classic3d|advanced3d|blender3d, layerOrder3d?: bool}",
+            has_comp,
+            new_group
+        ),
+        cmd!(
+            "layer.group",
+            "Group Layers",
+            ["Layer"],
+            None,
+            "{layers?, name?, parent?: bool (default true), renderer?: inherit|classic3d|advanced3d|blender3d, layerOrder3d?: bool}",
+            has_layers,
+            group_layers
+        ),
+        cmd!("layer.ungroup", "Ungroup Layers", ["Layer"], None, "{layer?}", has_layers, ungroup_layers),
+        cmd!("layer.toggleGroupCollapse", "Toggle Group Collapse", [], None, "{layer?, collapsed?: bool}", has_layers, toggle_group_collapse),
+        cmd!(
+            "layer.groupSettings",
+            "Group 3D Settings",
+            [],
+            None,
+            "{layer?, renderer?: inherit|classic3d|advanced3d|blender3d, layerOrder3d?: bool}",
+            has_layers,
+            group_settings
+        ),
         cmd!(
             "layer.settings",
             "Layer Settings...",
@@ -187,7 +218,15 @@ pub fn specs() -> Vec<CommandSpec> {
             p["frames"] = json!(1);
             slip(s, &p)
         }),
-        cmd!("layer.arrange", "Arrange", ["Layer", "Arrange"], None, "{layers?, to: front|forward|backward|back, index?, above?: layer}", has_layers, arrange),
+        cmd!(
+            "layer.arrange",
+            "Arrange",
+            ["Layer", "Arrange"],
+            None,
+            "{layers?, to: front|forward|backward|back, index?, above?: layer, intoGroup?: layer, setGroup?: layer|null}",
+            has_layers,
+            arrange
+        ),
         cmd!(
             "layer.precompose",
             "Pre-compose...",

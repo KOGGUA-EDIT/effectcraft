@@ -51,6 +51,7 @@ fn rust_plugins_apply_by_id() {
         description: String::new(),
         overlay: false,
         margin: 0,
+        cache: Default::default(),
         params: vec![PluginParam { id: "on".into(), name: "On".into(), kind: PluginParamKind::Checkbox { default: true }, group: String::new() }],
     };
     register_plugin(Arc::new(Swap { m })).unwrap();

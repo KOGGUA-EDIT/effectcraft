@@ -332,7 +332,7 @@ pub(crate) fn selectable(comp: &Comp, l: &Layer) -> bool {
 /// An error when every one of them is locked.
 pub(crate) fn unlocked(s: &Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> Result<Vec<LayerId>> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let locked = |id: &LayerId| comp.layer(*id).is_some_and(|l| l.switches.locked);
+    let locked = |id: &LayerId| comp.layer(*id).is_some_and(|l| comp.effective_locked(l));
     match ids.iter().find(|id| locked(id)) {
         Some(first) if ids.iter().all(locked) => {
             let name = comp.layer(*first).map(|l| l.name.clone()).unwrap_or_default();

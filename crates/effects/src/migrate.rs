@@ -203,6 +203,30 @@ fn take_prop(g: &mut PropGroup, match_id: &str) -> Option<Property> {
     }
 }
 
+/// Remove a property whose leaf match id is `leaf` from any nested group whose full path is
+/// not in `kept` (used when a plug-in moves a parameter between groups).
+fn take_unclaimed_by_leaf(g: &mut PropGroup, prefix: &str, leaf: &str, kept: &dyn Fn(&str) -> bool) -> Option<Property> {
+    for i in 0..g.children.len() {
+        match &g.children[i] {
+            Node::Prop(pr) if pr.match_id == leaf && !kept(&format!("{prefix}{}", pr.match_id)) => {
+                if let Node::Prop(pr) = g.children.remove(i) {
+                    return Some(pr);
+                }
+            }
+            Node::Group(_) => {
+                if let Node::Group(sg) = &mut g.children[i] {
+                    let next = format!("{prefix}{}/", sg.match_id);
+                    if let Some(pr) = take_unclaimed_by_leaf(sg, &next, leaf, kept) {
+                        return Some(pr);
+                    }
+                }
+            }
+            Node::Prop(_) => {}
+        }
+    }
+    None
+}
+
 /// Remove the property at spec id `id` (`a/b/param`) from `g`.
 fn take_at(g: &mut PropGroup, id: &str) -> Option<Property> {
     match id.split_once('/') {
@@ -314,13 +338,16 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
             }
         }
     }
+    let is_plugin = !spec.id.starts_with("ec.");
+    let kept =
+        |id: &str| id == crate::EFFECT_OPACITY || spec.params.iter().any(|ps| ps.id == id || (matches!(ps.ui, ParamUi::Layer) && layer_source_id(ps.id) == id));
     for ps in &spec.params {
         // Locate the stored property: at its spec path, under an old id, or at top level
         // before it moved into a twirl-down group.
         // A plug-in parameter whose id is back with another kind (a slider dropped in one
         // version, a point added under its id in the next): the stale value is replaced by the
         // new kind's default.
-        if !spec.id.starts_with("ec.") && prop_at(g, ps.id).is_some_and(|pr| std::mem::discriminant(&pr.value) != std::mem::discriminant(&ps.default)) {
+        if is_plugin && prop_at(g, ps.id).is_some_and(|pr| std::mem::discriminant(&pr.value) != std::mem::discriminant(&ps.default)) {
             take_at(g, ps.id);
         }
         let found = prop_at(g, ps.id).is_some();
@@ -336,15 +363,16 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 // Not when the top-level leaf is an old id of another parameter (Radio
                 // Waves' old `velocity` is the new `waveMotion/expansion`).
                 let aliased = PARAM_ID_ALIASES.iter().any(|(e, old, _)| *e == spec.id && *old == leaf);
-                (leaf != ps.id && !aliased && !spec.params.iter().any(|q| q.id == leaf)).then(|| take_prop(g, leaf)).flatten()
+                let from_top = (leaf != ps.id && !aliased && !spec.params.iter().any(|q| q.id == leaf)).then(|| take_prop(g, leaf)).flatten();
+                from_top.or_else(|| is_plugin.then(|| take_unclaimed_by_leaf(g, "", leaf, &kept)).flatten())
             });
             let (path, leaf) = ps.id.rsplit_once('/').map(|(p, l)| (Some(p), l)).unwrap_or((None, ps.id));
             let pr = match moved {
-                Some(mut pr) => {
+                Some(mut pr) if !is_plugin || std::mem::discriminant(&pr.value) == std::mem::discriminant(&ps.default) => {
                     pr.match_id = leaf.to_string();
                     pr
                 }
-                None => {
+                _ => {
                     let v = legacy_default(spec.id, ps.id).unwrap_or_else(|| default_value(ps, layer_size));
                     let mut pr = Property::new(ids.alloc(), leaf, ps.name, v).with_ui(ps.ui.clone());
                     pr.spatial = matches!(ps.ui, ParamUi::Point);
@@ -356,7 +384,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 Some(i) if i <= sub.children.len() => sub.children.insert(i, pr.into()),
                 _ => sub.children.push(pr.into()),
             };
-            match path.and_then(|path| nested_group(g, ids, path)) {
+            match path.and_then(|path| nested_group(g, ids, path, spec.id)) {
                 Some(sub) => at(sub),
                 None => at(g),
             }
@@ -368,17 +396,23 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         let sid = layer_source_id(ps.id);
         if matches!(ps.ui, ParamUi::Layer) && !spec.params.iter().any(|q| q.id == sid) && prop_at(g, &sid).is_none() {
             let (path, leaf) = ps.id.rsplit_once('/').map(|(p, l)| (Some(p), l)).unwrap_or((None, ps.id));
-            // Companions of grouped layer parameters were once stored at top level.
-            let src = take_prop(g, &sid).map(|mut p| {
-                p.match_id = layer_source_id(leaf);
-                p
-            });
+            let src_leaf = layer_source_id(leaf);
+            // Companions of grouped layer parameters were once stored at top level (or in an
+            // earlier group for plug-in parameters).
+            let src = (!kept(&src_leaf))
+                .then(|| take_prop(g, &src_leaf))
+                .flatten()
+                .or_else(|| is_plugin.then(|| take_unclaimed_by_leaf(g, "", &src_leaf, &kept)).flatten())
+                .map(|mut p| {
+                    p.match_id = src_leaf.clone();
+                    p
+                });
             let src = src.unwrap_or_else(|| {
-                let mut src = Property::new(ids.alloc(), &layer_source_id(leaf), &format!("{} Source", ps.name), Value::Enum(2)).with_ui(ParamUi::Hidden);
+                let mut src = Property::new(ids.alloc(), &src_leaf, &format!("{} Source", ps.name), Value::Enum(2)).with_ui(ParamUi::Hidden);
                 src.hold_only = true;
                 src
             });
-            match path.and_then(|path| nested_group(g, ids, path)) {
+            match path.and_then(|path| nested_group(g, ids, path, spec.id)) {
                 Some(sub) => sub.children.push(src.into()),
                 None => g.children.push(src.into()),
             }
@@ -396,7 +430,8 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
     {
         pr.value = Value::Bool(on);
     }
-    // Refresh twirl-down group names.
+    // Refresh twirl-down group names. Built-in effects resolve from `group_name`; plug-ins keep
+    // their declared `group` display labels.
     fn names(g: &mut PropGroup) {
         for c in &mut g.children {
             if let Node::Group(sg) = c {
@@ -408,20 +443,44 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
             }
         }
     }
-    if !USER_EDITED_CATEGORIES.contains(&spec.category) && spec.params.iter().any(|p| p.id.contains('/')) {
+    fn plugin_names(g: &mut PropGroup, prefix: &str, effect_id: &str) {
+        for c in &mut g.children {
+            if let Node::Group(sg) = c {
+                let full = if prefix.is_empty() { sg.match_id.clone() } else { format!("{prefix}/{}", sg.match_id) };
+                if let Some(n) = crate::plugin::group_display_name(effect_id, &full) {
+                    sg.name = n;
+                }
+                plugin_names(sg, &full, effect_id);
+            }
+        }
+    }
+    if is_plugin {
+        plugin_names(g, "", spec.id);
+    } else if !USER_EDITED_CATEGORIES.contains(&spec.category) && spec.params.iter().any(|p| p.id.contains('/')) {
         names(g);
     }
     // A plug-in (its ids never start with `ec.`) that dropped a parameter: the instance keeps the
     // saved value and keys, but the control is hidden, as for a parameter that became internal.
-    if !spec.id.starts_with("ec.") {
-        let kept = |id: &str| spec.params.iter().any(|ps| ps.id == id || (matches!(ps.ui, ParamUi::Layer) && layer_source_id(ps.id) == id));
-        for c in &mut g.children {
-            if let Node::Prop(pr) = c
-                && !kept(&pr.match_id)
-            {
-                pr.ui = ParamUi::Hidden;
+    // Empty groups left after moving parameters away are removed.
+    if is_plugin {
+        fn hide_dropped_and_prune(g: &mut PropGroup, prefix: &str, kept: &dyn Fn(&str) -> bool) {
+            for c in &mut g.children {
+                match c {
+                    Node::Prop(pr) => {
+                        if !kept(&format!("{prefix}{}", pr.match_id)) {
+                            pr.ui = ParamUi::Hidden;
+                        }
+                    }
+                    Node::Group(sg) if sg.match_id == effectcraft_project::effect_masks::GROUP => {}
+                    Node::Group(sg) => {
+                        let next = format!("{prefix}{}/", sg.match_id);
+                        hide_dropped_and_prune(sg, &next, kept);
+                    }
+                }
             }
+            g.children.retain(|c| !matches!(c, Node::Group(sg) if sg.children.is_empty()));
         }
+        hide_dropped_and_prune(g, "", &kept);
     }
     *g != before
 }
@@ -763,6 +822,9 @@ mod tests {
             version: "2".into(),
             author: String::new(),
             description: String::new(),
+            overlay: false,
+            margin: 0,
+            cache: Default::default(),
             params: serde_json::from_value(params).unwrap(),
         };
         let spec = register_plugin(std::sync::Arc::new(P(m))).unwrap();
@@ -805,6 +867,78 @@ mod tests {
         };
         upgrade_instance(&again, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
         assert_eq!(prop_at(&mut g, "retired").unwrap().ui, ParamUi::Number);
+    }
+
+    #[test]
+    fn upgrade_of_a_grouped_plugin_migrates_flat_moved_and_dropped_params() {
+        use crate::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+        struct P(PluginManifest);
+        impl EffectPlugin for P {
+            fn manifest(&self) -> &PluginManifest {
+                &self.0
+            }
+            fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let m = PluginManifest {
+            api: 2,
+            id: "org.test.effects.migrate-grouped-plugin".into(),
+            name: "Migrate Grouped".into(),
+            category: "Test Plug-ins".into(),
+            version: "2".into(),
+            author: String::new(),
+            description: String::new(),
+            overlay: false,
+            margin: 0,
+            cache: Default::default(),
+            params: serde_json::from_value(serde_json::json!([
+                {"id": "feather", "name": "Feather", "group": "边缘精修", "type": "slider", "default": 1.0, "min": 0.0, "max": 20.0},
+                {"id": "matte", "name": "Matte", "group": "边缘精修", "type": "layer"},
+                {"id": "tint", "name": "Tint", "group": "red", "type": "slider", "default": 4.0, "min": 0.0, "max": 10.0},
+                {"id": "pivot", "name": "Pivot", "group": "高级/几何", "type": "point", "default": [0.25, 0.5]}
+            ]))
+            .unwrap(),
+        };
+        let spec = register_plugin(std::sync::Arc::new(P(m))).unwrap();
+        let mut next = 1;
+        let mut g = Ids(&mut next).group(spec.id, spec.name);
+        g.kind = effectcraft_project::GroupKind::Effect { effect: spec.id.to_string() };
+        // Old flat layout (like an existing project before the plug-in added `group`).
+        let mut flat_feather = effectcraft_project::Property::new(100, "feather", "Feather", Value::Scalar(8.5)).with_ui(ParamUi::Number);
+        flat_feather.keys.push(effectcraft_keyframe::Keyframe::new(Default::default(), Value::Scalar(6.0)));
+        g.children.push(flat_feather.into());
+        g.children.push(effectcraft_project::Property::new(101, "matte", "Matte", Value::Layer(Some(9))).with_ui(ParamUi::Layer).into());
+        g.children.push(effectcraft_project::Property::new(102, "matteSource", "Matte Source", Value::Enum(1)).with_ui(ParamUi::Hidden).into());
+        // Moved from an old group, plus a dropped parameter inside that old group.
+        let mut old_group = Ids(&mut next).group("旧组", "旧组");
+        old_group.children.push(effectcraft_project::Property::new(103, "tint", "Tint", Value::Scalar(7.0)).with_ui(ParamUi::Number).into());
+        old_group.children.push(effectcraft_project::Property::new(104, "pivot", "Pivot", Value::Scalar(3.0)).with_ui(ParamUi::Number).into());
+        old_group.children.push(effectcraft_project::Property::new(105, "legacy", "Legacy", Value::Scalar(2.0)).with_ui(ParamUi::Number).into());
+        g.children.push(old_group.into());
+
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 80.0]));
+        let feather = prop_at(&mut g, "边缘精修/feather").unwrap();
+        assert_eq!((feather.uid, &feather.value, feather.keys.len()), (100, &Value::Scalar(8.5), 1));
+        assert_eq!(prop_at(&mut g, "边缘精修/matte").unwrap().value, Value::Layer(Some(9)));
+        assert_eq!(prop_at(&mut g, "边缘精修/matteSource").unwrap().value, Value::Enum(1));
+        let red = g.sub("red").unwrap();
+        assert_eq!(red.name, "red", "plug-in lowercase group name must not be rewritten by built-in PARAM_GROUPS");
+        assert_eq!(prop_at(&mut g, "red/tint").unwrap().value, Value::Scalar(7.0));
+        let pivot = prop_at(&mut g, "高级/几何/pivot").unwrap();
+        assert_eq!((&pivot.value, &pivot.ui), (&Value::Vec2([25.0, 40.0]), &ParamUi::Point));
+        assert_eq!(prop_at(&mut g, "旧组/legacy").unwrap().ui, ParamUi::Hidden, "dropped grouped parameter must be hidden");
+        assert!(!upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 80.0]));
+
+        // Moving all kept params out of a group prunes the now-empty old group.
+        let mut g2 = instantiate(spec, &mut Ids(&mut next), spec.name, [100.0, 80.0]);
+        let mut old_only = Ids(&mut next).group("临时组", "临时组");
+        let moved_tint = take_at(&mut g2, "red/tint").unwrap();
+        old_only.children.push(moved_tint.into());
+        g2.children.push(old_only.into());
+        assert!(upgrade_instance(spec, &mut g2, &mut Ids(&mut next), [100.0, 80.0]));
+        assert!(g2.sub("临时组").is_none(), "empty group left behind by a move should be pruned");
+        assert!(prop_at(&mut g2, "red/tint").is_some());
     }
 
     /// #4210: a plug-in in the category of the built-in expression controls shows a parameter

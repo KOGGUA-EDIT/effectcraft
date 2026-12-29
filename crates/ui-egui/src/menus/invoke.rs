@@ -294,7 +294,17 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if effectcraft_engine::find_command(id).is_none() {
         app.session.check_gate(id, &params)?;
     }
-    if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
+    if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath" | "i18n.openTranslationsFolder" | "i18n.reloadPacks") {
+        return frontend(app, ctx, id, params);
+    }
+    if id == "i18n.exportTemplate" {
+        let to_config = params.get("toConfig").and_then(Value::as_bool).unwrap_or(false);
+        if !to_config
+            && params.get("path").is_none()
+            && let Some(r) = file_dialog(app, id, &params)
+        {
+            return r;
+        }
         return frontend(app, ctx, id, params);
     }
     // Layer ▸ New ▸ Text (menu, shortcut, context menus) puts an insertion point in the centre of

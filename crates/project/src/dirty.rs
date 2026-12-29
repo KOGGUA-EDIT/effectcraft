@@ -2,8 +2,8 @@
 
 use super::comp::Comp;
 use super::item::{Heard, ItemId};
-use super::layer::{Layer, LayerSource, reads_other_frames};
-use super::{Arc, GroupKind, Node, Project, Tick};
+use super::layer::{Layer, LayerSource};
+use super::{Arc, Project, Tick};
 
 /// Precomps nested deeper than this count as changed wherever they show.
 const MAX_DEPTH: usize = 32;
@@ -88,25 +88,22 @@ fn shown(l: &Layer, outer: &Comp, n: &Comp, inner: Option<Vec<(Tick, Tick)>>) ->
     let whole = vec![(l.in_point - before, l.out_point + after)];
     let responsive = (l.stretch - 100.0).abs() > 1e-9 && n.markers.iter().any(|m| m.protected && m.duration > Tick::ZERO);
     let Some(inner) = inner else { return whole };
-    if l.props.get("timeRemap").is_some() || responsive || reads_itself_elsewhen(l) {
+    if l.props.get("timeRemap").is_some() || responsive || l.picked_layers().contains(&l.id) {
         return whole;
     }
-    // (a nested frame either side: Preserve Frame Rate holds nested frames, Frame Blending mixes
-    // neighbours)
+    let Some(radius) = l.temporal_frame_radius() else {
+        return whole;
+    };
+    // (a nested frame either side plus any bounded plug-in temporal radius: Preserve Frame Rate
+    // holds nested frames, Frame Blending mixes neighbours)
     let fd = n.frame_duration();
+    let pad = Tick(fd.0.saturating_mul(i64::from(radius).saturating_add(1)));
     inner
         .into_iter()
         .filter_map(|(s, e)| {
-            let (x, y) = (l.comp_time(s - fd), l.comp_time(e + fd));
+            let (x, y) = (l.comp_time(s - pad), l.comp_time(e + pad));
             let (lo, hi) = (x.min(y).max(l.in_point), x.max(y).min(l.out_point));
             (lo <= hi).then(|| (lo - before, hi + after))
         })
         .collect()
-}
-
-/// Some effect of `l` reads the layer at other times ([`reads_other_frames`]) or picks the layer
-/// itself (a layer parameter set to its own layer).
-fn reads_itself_elsewhen(l: &Layer) -> bool {
-    let time_fx = |c: &Node| matches!(c, Node::Group(f) if matches!(&f.kind, GroupKind::Effect { effect } if reads_other_frames(effect)));
-    l.picked_layers().contains(&l.id) || l.props.group("effects").is_some_and(|e| e.children.iter().any(time_fx))
 }

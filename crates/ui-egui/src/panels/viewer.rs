@@ -224,6 +224,7 @@ struct Vw<'a> {
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
     axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    center_hits: Vec<(LayerId, Pos2)>,
     light_handles: Vec<tools::LightHandle>,
     vertex_hits: Vec<VertexHit>,
     vertex_marks: Vec<ov::VertexMark>,
@@ -287,6 +288,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         gesture: None,
         handle_hits: vec![],
         axis_hits: vec![],
+        center_hits: vec![],
         light_handles: vec![],
         vertex_hits: vec![],
         vertex_marks: vec![],
@@ -661,6 +663,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     let painter = v.painter.clone();
     let mut handle_hits = std::mem::take(&mut v.handle_hits);
     let mut axis_hits = std::mem::take(&mut v.axis_hits);
+    let mut center_hits = std::mem::take(&mut v.center_hits);
     let mut vertex_hits = std::mem::take(&mut v.vertex_hits);
     let mut vertex_marks = std::mem::take(&mut v.vertex_marks);
     let mut key_hits = std::mem::take(&mut v.key_hits);
@@ -689,9 +692,13 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
         // Nulls are rig controls: their outlines remain visible without selection (#1642).
         // Keep this separate from selected layers so they gain no handles, anchors or paths. Solo
         // scope matches picking (`selectable_layers`), so a null that can't be clicked isn't drawn.
-        let any_solo = comp.layers.iter().any(|l| l.switches.solo && l.source.is_av());
+        let any_solo = comp.any_solo();
         for l in comp.layers.iter().filter(|l| {
-            matches!(l.source, LayerSource::Null) && !selected.contains(&l.id) && l.is_active_at(time) && l.switches.video && (!any_solo || l.switches.solo)
+            matches!(l.source, LayerSource::Null)
+                && !selected.contains(&l.id)
+                && l.is_active_at(time)
+                && comp.effective_video(l)
+                && (!any_solo || comp.effective_solo(l))
         }) {
             let outline = layer_outline(ectx, l);
             if outline.len() > 2 {
@@ -753,6 +760,32 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 let outline = layer_outline(ectx, l);
                 if outline.len() > 2 {
                     painter.add(egui::Shape::closed_line(outline.iter().map(|p| map.to_screen(*p)).collect(), Stroke::new(1.0, col)));
+                }
+                // 3D layers without a 2D quad (.blend, Model, Primitive): draw XY move dot + local XYZ axes.
+                if l.is_3d() && !l.is_camera() && !l.is_light() {
+                    if let Some(tr) = l.transform() {
+                        let a = ectx.v3(l, tr, "anchor", [0.0; 3]);
+                        if let Some(pt) = super::viewer::geometry::anchor_in_comp(ectx, l) {
+                            let s = map.to_screen(pt);
+                            for g in axis_arrows(ectx, l, a, &map) {
+                                painter.arrow(g.tail, g.tip - g.tail, Stroke::new(2.0, g.color));
+                                if !l.switches.locked {
+                                    axis_hits.push((l.id, [g.tail + (g.tip - g.tail) * 0.28, g.tip], g.drag.0, g.drag.1));
+                                    app.auto.add(&format!("viewer.gizmo.{}.{}", l.id.0, g.name), Rect::from_center_size(g.tip, vec2(12.0, 12.0)), "3D axis");
+                                }
+                            }
+                            painter.circle_filled(s, 6.0, Color32::from_black_alpha(170));
+                            painter.circle_filled(s, 4.5, Color32::WHITE);
+                            painter.circle_stroke(s, 4.5, Stroke::new(1.5, col));
+                            if !l.switches.locked {
+                                center_hits.push((l.id, s));
+                                app.auto.add(&format!("viewer.gizmo.{}.xy", l.id.0), Rect::from_center_size(s, vec2(16.0, 16.0)), "3D XY move");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if outline.len() > 2 {
                     continue;
                 }
                 // Cameras, lights, empty layers: just the anchor.
@@ -798,6 +831,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     }
     v.handle_hits = handle_hits;
     v.axis_hits = axis_hits;
+    v.center_hits = center_hits;
     v.vertex_hits = vertex_hits;
     v.vertex_marks = vertex_marks;
     v.key_hits = key_hits;
@@ -1238,7 +1272,10 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                 } else if vertex_at(hp, true).or_else(|| vertex_at(hp, false)).is_some() {
                     // A path point under a box handle is grabbed first: no resize cursor.
                     egui::CursorIcon::PointingHand
-                } else if axis_at(&axis_hits, hp).is_some() || tools::light_handle_at(&v.light_handles, hp).is_some() {
+                } else if v.center_hits.iter().any(|(_, c)| c.distance(hp) < 9.0)
+                    || axis_at(&axis_hits, hp).is_some()
+                    || tools::light_handle_at(&v.light_handles, hp).is_some()
+                {
                     egui::CursorIcon::Move
                 } else if let Some((.., cursor)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(hp) < HANDLE) {
                     *cursor
@@ -1536,6 +1573,17 @@ fn begin_layer_move(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, com
     (!layers.is_empty()).then_some(Gesture::Move { layers, start: cpt, snap_src, applied_path })
 }
 
+fn begin_center_move(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, comp: &Comp, lid: LayerId, cpt: [f64; 2], alt: bool) -> Option<Gesture> {
+    let move_path = app.session.prefs.composition.move_entire_motion_path;
+    let l = comp.layer(lid)?;
+    let p0 = ectx.v3(l, l.transform()?, "position", [0.0; 3]);
+    let (ax, ay) = drag_axes(ectx, l);
+    let layers = vec![(lid, p0, ax, ay)];
+    let layers = if alt { alt_duplicate(app, ui, layers) } else { layers };
+    let applied_path = move_path.then(|| ([0.0; 2], Arc::downgrade(&app.session.project)));
+    Some(Gesture::Move { layers, start: cpt, snap_src: None, applied_path })
+}
+
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let comp_rect = v.comp_rect;
     let zoom = v.zoom;
@@ -1728,9 +1776,11 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             Tool::Selection => {
                 let cpt = map.to_comp(press);
                 let move_path = app.session.prefs.composition.move_entire_motion_path;
-                // A gizmo arrow is drawn over the box handles, so it is grabbed first: move along
-                // that axis only, without snapping.
-                if let Some((lid, _, ax, ay)) = axis_at(&axis_hits, press) {
+                // The XY center dot on 3D object/Blender gizmos moves freely in the view plane;
+                // axis arrows move strictly along the layer's own local X/Y/Z axis.
+                if let Some((lid, _)) = v.center_hits.iter().rev().find(|(_, c)| c.distance(press) < 9.0).copied() {
+                    begin_center_move(app, ui, ectx, comp, lid, cpt, mods.alt)
+                } else if let Some((lid, _, ax, ay)) = axis_at(&axis_hits, press) {
                     let p0 = comp.layer(lid).and_then(|l| Some(ectx.v3(l, l.transform()?, "position", [0.0; 3])));
                     p0.map(|p0| {
                         // Alt duplicates the layer and moves the copy along the axis.

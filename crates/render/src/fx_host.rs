@@ -180,6 +180,10 @@ pub(crate) fn comp_scene(ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_eff
 pub(crate) const MAX_FX_DEPTH: usize = 8;
 
 impl EffectHost for FxHost<'_, '_, '_> {
+    fn is_cancelled(&self) -> bool {
+        self.r.footage.called_off()
+    }
+
     fn note_object_matte_mismatch(&self) {
         self.r.note_object_matte_mismatch();
     }
@@ -223,13 +227,95 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn self_at(&self, layer_time: f64, effects: usize) -> Option<Buf> {
-        if self.r.depth > MAX_FX_DEPTH || self.layer.switches.adjustment {
+        if !layer_time.is_finite() {
+            log::warn!("effect self_at: non-finite layer_time={layer_time} on layer `{}`", self.layer.name);
+            return None;
+        }
+        if self.r.depth > MAX_FX_DEPTH {
+            log::warn!(
+                "effect self_at: nesting depth {} exceeds MAX_FX_DEPTH ({MAX_FX_DEPTH}) on layer `{}` at t={layer_time:.6}",
+                self.r.depth,
+                self.layer.name
+            );
+            return None;
+        }
+        if self.layer.switches.adjustment {
+            log::debug!("effect self_at: adjustment layer `{}` has no self input at t={layer_time:.6}", self.layer.name);
+            return None;
+        }
+        if self.r.footage.called_off() {
+            log::warn!("effect self_at: render cancelled for layer `{}` at t={layer_time:.6}", self.layer.name);
             return None;
         }
         let n = effects.min(self.index);
-        let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
+        let mut lt = Tick::from_seconds_f64(layer_time);
+        // Snap sub-40 ns float accumulation drift (e.g. repeated `t += 1.0 / fps`) back to the frame boundary.
+        let snapped = self.ctx.comp.frame_rate.snap_nearest(lt);
+        if (snapped - lt).abs() <= Tick(10_000) {
+            lt = snapped;
+        }
+        let mut t = self.layer.comp_time(lt);
+        if lt >= Tick::ZERO && self.layer.props.get("timeRemap").is_none() && self.layer.layer_time(t) < Tick::ZERO {
+            t += Tick(if self.layer.effective_stretch() >= 0.0 { 1 } else { -1 });
+        }
+        let sub_ctx = self.ctx.at(t);
         let sub = self.r.nested();
-        sub.layer_input(&self.ctx.at(t), self.layer, n).map(|b| (*b).clone())
+        let out = sub.layer_input(&sub_ctx, self.layer, n).map(|b| (*b).clone());
+        if out.is_none() {
+            if self.r.footage.called_off() {
+                log::warn!("effect self_at: render cancelled while decoding layer `{}` at t={layer_time:.6}", self.layer.name);
+            } else {
+                match &self.layer.source {
+                    LayerSource::Comp { item } => {
+                        let nested_t = sub_ctx.nested_time(self.layer);
+                        if self.r.project.comp_contains(*item, self.ctx.comp_id) {
+                            log::warn!("effect self_at: recursive comp reference on layer `{}` at t={layer_time:.6}", self.layer.name);
+                        } else if let Some(nc) = self.r.project.comp(*item)
+                            && !nc.covers(nested_t)
+                        {
+                            if nested_t >= nc.duration {
+                                log::debug!(
+                                    "effect self_at: layer `{}` time {:.6}s is past nested comp duration {:.6}s",
+                                    self.layer.name,
+                                    nested_t.seconds(),
+                                    nc.duration.seconds()
+                                );
+                            } else {
+                                log::warn!(
+                                    "effect self_at: layer `{}` time {:.6}s is outside nested comp bounds [0, {:.6}s)",
+                                    self.layer.name,
+                                    nested_t.seconds(),
+                                    nc.duration.seconds()
+                                );
+                            }
+                        } else {
+                            log::warn!("effect self_at: layer_input returned None for comp layer `{}` at t={layer_time:.6}", self.layer.name);
+                        }
+                    }
+                    LayerSource::Footage { item } => {
+                        let item_id = sub_ctx.media_item(self.layer, *item);
+                        match self.r.project.item(item_id).map(|i| &i.kind) {
+                            Some(ItemKind::Footage(f)) if f.missing => {
+                                log::warn!("effect self_at: footage missing for layer `{}` (`{}`) at t={layer_time:.6}", self.layer.name, f.path);
+                            }
+                            Some(ItemKind::Footage(f)) if !f.has_video => {
+                                log::warn!("effect self_at: footage has no video for layer `{}` (`{}`) at t={layer_time:.6}", self.layer.name, f.path);
+                            }
+                            Some(ItemKind::Footage(f)) => {
+                                log::warn!("effect self_at: footage decode returned None for layer `{}` (`{}`) at t={layer_time:.6}", self.layer.name, f.path);
+                            }
+                            _ => {
+                                log::warn!("effect self_at: footage item unavailable for layer `{}` at t={layer_time:.6}", self.layer.name);
+                            }
+                        }
+                    }
+                    other => {
+                        log::warn!("effect self_at: layer_input returned None for layer `{}` ({}) at t={layer_time:.6}", self.layer.name, other.type_name());
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {

@@ -314,7 +314,13 @@ impl<'a> Renderer<'a> {
         comp.layers
             .iter()
             .rev()
-            .filter(|l| l.is_active_at(t) && l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (self.opts.guides || !l.switches.guide))
+            .filter(|l| {
+                l.is_active_at(t)
+                    && comp.layer_has_video(l)
+                    && !l.environment
+                    && (!any_solo || comp.effective_solo(l))
+                    && (self.opts.guides || !l.switches.guide)
+            })
             .collect()
     }
 
@@ -364,7 +370,7 @@ impl<'a> Renderer<'a> {
         let Some(b) = content_bounds(ctx, layer) else { return vec![] };
         let s = self.opts.scale;
         let (l2c, _) = ctx.layer_to_comp(layer);
-        let m = Mat3::scale(vec2(s, s)) * self.outer.map_or(l2c, |o| o * l2c);
+        let m = self.out_matrix() * Mat3::scale(vec2(s, s)) * self.outer.map_or(l2c, |o| o * l2c);
         let c = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| m.apply(vec2(x, y)));
         let (w, h) = (size.0 as i64, size.1 as i64);
         let mut out = vec![];
@@ -388,15 +394,21 @@ impl<'a> Renderer<'a> {
     /// layers).
     pub fn run_effects_on(&self, ctx: &EvalCtx, layer: &Layer, adjustment: bool, target: &mut dyn FxTarget) {
         // `target` is used as it is: the comp below for adjustment layers (the callers).
-        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { adjustment, limit: usize::MAX, origin: [0.0; 2] }, None, target);
+        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { adjustment, limit: usize::MAX, origin: [0.0; 2], roi_cropped: false }, None, target);
     }
 
     /// [`Renderer::run_effects_on`] for a (non-adjustment) layer's own pixels: `target` holds
     /// them in effect space (as [`Renderer::layer_input`] hands them out) and the result stays
     /// there. Returns the effect-space origin in layer coordinates (rebase by its negation).
     pub fn run_layer_effects_on(&self, ctx: &EvalCtx, layer: &Layer, target: &mut dyn FxTarget) -> [f64; 2] {
+        self.run_layer_effects_cropped_on(ctx, layer, target, false)
+    }
+
+    /// [`Renderer::run_layer_effects_on`], skipping full-layer `cover` / `align` when the caller
+    /// already cropped the buffer to the ROI + effect margin.
+    pub fn run_layer_effects_cropped_on(&self, ctx: &EvalCtx, layer: &Layer, target: &mut dyn FxTarget, roi_cropped: bool) -> [f64; 2] {
         let origin = ctx.effect_bounds(layer).1;
-        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { adjustment: false, limit: usize::MAX, origin }, None, target);
+        self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { adjustment: false, limit: usize::MAX, origin, roi_cropped }, None, target);
         origin
     }
 
@@ -450,4 +462,46 @@ impl<'a> Renderer<'a> {
     pub fn track_matte<'c>(&self, ctx: &EvalCtx<'c>, layer: &Layer) -> Option<(&'c Layer, MatteKind)> {
         layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)))
     }
+}
+
+/// Whether `folder` is an enabled `group_folder` with at least one enabled video effect.
+pub fn group_has_active_video_effects(comp: &effectcraft_project::Comp, folder: &Layer) -> bool {
+    folder.group_folder
+        && comp.effective_video(folder)
+        && folder.switches.effects
+        && folder.effects().is_some_and(|fx| {
+            fx.groups().any(|g| {
+                g.enabled
+                    && matches!(
+                        &g.kind,
+                        effectcraft_project::GroupKind::Effect { effect }
+                            if !effectcraft_effects::audio_fx::is_audio_effect(effect)
+                    )
+            })
+        })
+}
+
+/// Outermost-to-innermost `group_folder` ancestors of `layer` that carry active video effects.
+pub fn active_effect_groups(comp: &effectcraft_project::Comp, layer: &Layer) -> Vec<effectcraft_project::LayerId> {
+    let mut chain = Vec::new();
+    let mut cur = layer.group_id;
+    let mut depth = 0usize;
+    while let Some(gid) = cur {
+        let Some(g) = comp.layer(gid) else { break };
+        if group_has_active_video_effects(comp, g) {
+            chain.push(g.id);
+        }
+        if depth >= 16 {
+            break;
+        }
+        depth += 1;
+        cur = g.group_id;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Whether any `group_folder` in `comp` has active video effects.
+pub fn has_any_active_group_effects(comp: &effectcraft_project::Comp) -> bool {
+    comp.layers.iter().any(|l| group_has_active_video_effects(comp, l))
 }

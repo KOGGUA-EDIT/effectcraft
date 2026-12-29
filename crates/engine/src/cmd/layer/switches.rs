@@ -19,8 +19,14 @@ pub(super) fn set_switch(s: &mut Session, p: &Value) -> Result<Value> {
         let first = comp.layers.iter().find(|l| ids.contains(&l.id)).map(|l| switch_value(l, &name)).unwrap_or(Some(false));
         let Some(first) = first else { return Err(bad("layer.setSwitch", format!("unknown switch `{name}`"))) };
         let target = v.unwrap_or(!first);
+        let eff_renderers: Vec<(LayerId, effectcraft_project::Renderer)> = if matches!(name.as_str(), "threeD" | "3d" | "3D") && target {
+            comp.layers.iter().filter(|l| ids.contains(&l.id)).map(|l| (l.id, comp.effective_renderer_for(l))).collect()
+        } else {
+            Vec::new()
+        };
         for l in comp.layers.iter_mut_where(|l| ids.contains(&l.id)) {
-            set_switch_value(l, &name, target);
+            let eff = eff_renderers.iter().find(|(id, _)| *id == l.id).map(|(_, r)| *r);
+            set_switch_value_with_renderer(l, &name, target, eff);
             last = target;
         }
         Ok(last)
@@ -41,12 +47,13 @@ fn set_switch_others(s: &mut Session, cid: ItemId, ids: &[LayerId], name: &str, 
         let mattes: Vec<LayerId> =
             if matches!(name, "video" | "eye") { comp.layers.iter().filter_map(|l| l.track_matte.map(|m| m.layer)).collect() } else { Vec::new() };
         let applies = |l: &Layer| match name {
-            "audio" => l.props.sub("audio").is_some(),
+            "audio" => l.group_folder || l.props.sub("audio").is_some(),
             "lock" | "locked" => true,
             // Every layer has a Video switch (it hides a null's outline in the viewer and turns a
             // camera or light off), as the Timeline's eye cell shows; track mattes keep theirs off
             // by design.
             "video" | "eye" => !mattes.contains(&l.id),
+            "solo" => (l.source.is_av() || l.group_folder) && !mattes.contains(&l.id),
             _ => l.source.is_av() && !mattes.contains(&l.id),
         };
         let mut alone = true;
@@ -55,9 +62,15 @@ fn set_switch_others(s: &mut Session, cid: ItemId, ids: &[LayerId], name: &str, 
             alone &= on == (ids.contains(&l.id) == active);
         }
         let others = value.unwrap_or(alone == active);
+        let eff_renderers: Vec<(LayerId, effectcraft_project::Renderer)> = if matches!(name, "threeD" | "3d" | "3D") {
+            comp.layers.iter().filter(|l| applies(l)).map(|l| (l.id, comp.effective_renderer_for(l))).collect()
+        } else {
+            Vec::new()
+        };
         for l in comp.layers.iter_mut_where(|l| applies(l)) {
             let v = if ids.contains(&l.id) { active } else { others };
-            set_switch_value(l, name, v);
+            let eff = eff_renderers.iter().find(|(id, _)| *id == l.id).map(|(_, r)| *r);
+            set_switch_value_with_renderer(l, name, v, eff);
         }
         Ok(others)
     })?;
@@ -85,7 +98,7 @@ fn switch_value(l: &Layer, name: &str) -> Option<bool> {
     })
 }
 
-fn set_switch_value(l: &mut Layer, name: &str, v: bool) {
+fn set_switch_value_with_renderer(l: &mut Layer, name: &str, v: bool, eff_renderer: Option<effectcraft_project::Renderer>) {
     let sw = &mut l.switches;
     match name {
         "video" | "eye" => sw.video = v,
@@ -102,6 +115,17 @@ fn set_switch_value(l: &mut Layer, name: &str, v: bool) {
         "threeD" | "3d" | "3D" => {
             if sw.three_d && !v {
                 drop_3d_values(l);
+            } else if !sw.three_d
+                && v
+                && eff_renderer == Some(effectcraft_project::Renderer::Blender3D)
+                && l.source.is_av()
+                && !l.source.is_blender()
+                && let Some(pr) = l.props.prop_mut("materialOptions/acceptsLights")
+                && pr.keys.is_empty()
+                && pr.expr.is_none()
+            {
+                // Auto self-emissive so EC 3D layers in a Blender 3D renderer show true colors.
+                pr.value = KV::Bool(false);
             }
             l.switches.three_d = v;
         }

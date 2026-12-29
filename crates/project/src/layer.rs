@@ -8,17 +8,19 @@ pub enum LightKind {
     Spot,
     #[default]
     Point,
+    Area,
     Ambient,
     Environment,
 }
 
 impl LightKind {
-    pub const ALL: [LightKind; 5] = [LightKind::Parallel, LightKind::Spot, LightKind::Point, LightKind::Ambient, LightKind::Environment];
+    pub const ALL: [LightKind; 6] = [LightKind::Parallel, LightKind::Spot, LightKind::Point, LightKind::Area, LightKind::Ambient, LightKind::Environment];
     pub fn label(self) -> &'static str {
         match self {
             LightKind::Parallel => "Parallel",
             LightKind::Spot => "Spot",
             LightKind::Point => "Point",
+            LightKind::Area => "Area",
             LightKind::Ambient => "Ambient",
             LightKind::Environment => "Environment",
         }
@@ -90,6 +92,8 @@ pub enum LayerSource {
     Blender {
         item: ItemId,
     },
+    /// Pinned composition-level Blender 3D renderer settings layer (always at the top).
+    BlenderSettings,
 }
 
 impl LayerSource {
@@ -116,11 +120,12 @@ impl LayerSource {
             LayerSource::Model { .. } => "3D Model",
             LayerSource::Primitive { .. } => "3D Primitive",
             LayerSource::Blender { .. } => "Blender 3D",
+            LayerSource::BlenderSettings => "Blender Settings",
         }
     }
-    /// Layers with pixels (cameras, lights and nulls have none).
+    /// Layers with pixels (cameras, lights, nulls and settings layers have none).
     pub fn is_av(&self) -> bool {
-        !matches!(self, LayerSource::Camera | LayerSource::Light { .. } | LayerSource::Null)
+        !matches!(self, LayerSource::Camera | LayerSource::Light { .. } | LayerSource::Null | LayerSource::BlenderSettings)
     }
     /// A 3D model or primitive layer (meshes; drawn by the Advanced 3D renderer).
     pub fn is_model(&self) -> bool {
@@ -129,6 +134,10 @@ impl LayerSource {
     /// A Blender scene layer (rendered in the unified Blender 3D space).
     pub fn is_blender(&self) -> bool {
         matches!(self, LayerSource::Blender { .. })
+    }
+    /// The pinned composition-level Blender 3D renderer settings layer.
+    pub fn is_blender_settings(&self) -> bool {
+        matches!(self, LayerSource::BlenderSettings)
     }
 }
 
@@ -208,12 +217,41 @@ pub fn is_audio_effect(id: &str) -> bool {
 /// Does effect `id` read its own layer at other times (`EffectHost::self_at`, `layer_at` on
 /// itself): the time effects (Echo, Posterize Time, Timewarp…), simulations, temporal smoothing
 /// and analysis (Remove Grain, Auto Levels, Color Stabilizer's reference frame, Warp Stabilizer,
+/// Query returning a registered plug-in's temporal access radius in frames:
+/// - `Some(0)`: reads only the current frame (stateless or time-only)
+/// - `Some(r)`: reads at most `r` frames before/after the current frame
+/// - `None`: unknown, unregistered, uncached, or unbounded temporal access
+pub type PluginTemporalRadiusFn = fn(&str) -> Option<u32>;
+
+static PLUGIN_TEMPORAL_RADIUS: std::sync::OnceLock<std::sync::RwLock<Option<PluginTemporalRadiusFn>>> = std::sync::OnceLock::new();
+
+/// Install the hook used to query a registered plug-in's temporal frame radius.
+pub fn set_plugin_temporal_radius(query: PluginTemporalRadiusFn) {
+    let slot = PLUGIN_TEMPORAL_RADIUS.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut g) = slot.write() {
+        *g = Some(query);
+    }
+}
+
+/// Query a registered plug-in's temporal frame radius (`None` for built-in effects, unregistered
+/// plug-ins, or plug-ins with unbounded/uncached temporal access).
+pub fn plugin_temporal_radius(id: &str) -> Option<u32> {
+    if id.starts_with("ec.") {
+        return None;
+    }
+    let query = PLUGIN_TEMPORAL_RADIUS.get()?.read().ok().and_then(|g| *g)?;
+    query(id)
+}
+
 /// Roto Brush…) and Clone strokes with a time offset? On a precomp layer, a change at one nested
 /// time then reaches frames of the layer far from where it shows. Plug-in effects (every id
-/// outside `ec.`) count too: plug-in API 2 reads the input at other times (`PluginHost`).
+/// outside `ec.`) count too unless they explicitly declare a zero temporal frame radius.
 // ponytail: hand-kept list of the effects that call `self_at`; a new one must be added here.
 pub fn reads_other_frames(id: &str) -> bool {
-    !id.starts_with("ec.") || id.starts_with("ec.time.") || id.starts_with("ec.sim.") || READS_OTHER_FRAMES.contains(&id)
+    if !id.starts_with("ec.") {
+        return !matches!(plugin_temporal_radius(id), Some(0));
+    }
+    id.starts_with("ec.time.") || id.starts_with("ec.sim.") || READS_OTHER_FRAMES.contains(&id)
 }
 
 /// The effects outside `ec.time.` and `ec.sim.` that read their own layer at other times.
@@ -423,6 +461,12 @@ impl Layer {
             environment,
             environment_background,
             proxy,
+            group_folder,
+            group_collapsed: _,
+            group_id,
+            group_renderer,
+            group_layer_order_3d,
+            pinned_top,
             props,
         } = self;
         *id == o.id
@@ -445,36 +489,82 @@ impl Layer {
             && *environment == o.environment
             && *environment_background == o.environment_background
             && *proxy == o.proxy
+            && *group_folder == o.group_folder
+            && *group_id == o.group_id
+            && *group_renderer == o.group_renderer
+            && *group_layer_order_3d == o.group_layer_order_3d
+            && *pinned_top == o.pinned_top
             && (if heard { *props == o.props } else { same_picture_props(props, &o.props) })
+    }
+
+    /// The maximum number of frames before/after the current frame that enabled effects on this
+    /// layer may read. Returns `Some(0)` when every effect reads only the current frame, `Some(r)`
+    /// when all time-reading effects are registered plug-ins with bounded radius `<= r`, and `None`
+    /// when the layer has time remap or any effect with unknown/unbounded temporal access.
+    pub fn temporal_frame_radius(&self) -> Option<u32> {
+        if self.props.get("timeRemap").is_some() {
+            return None;
+        }
+        let mut max_r = 0u32;
+        if let Some(e) = self.props.group("effects") {
+            for n in &e.children {
+                let Node::Group(f) = n else { continue };
+                if !f.enabled {
+                    continue;
+                }
+                let GroupKind::Effect { effect } = &f.kind else { continue };
+                if !reads_other_frames(effect) {
+                    continue;
+                }
+                if !effect.starts_with("ec.") {
+                    let r = plugin_temporal_radius(effect)?;
+                    max_r = max_r.max(r);
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(max_r)
     }
 
     /// The comp-time spans where `self` draws differently than `o` when the two differ only in
     /// the keyframes of their properties (a key's value, ease or interpolation moved in the
     /// Timeline or Graph Editor), anywhere in the property tree: Transform, effects, masks, shape
-    /// contents, text animators, layer styles… Per changed property, from two keys before the
-    /// first changed key to two after the last (auto-Bezier and continuous tangents reach the
-    /// neighbouring segments), to the layer's in or out point past the first or last key (values
-    /// hold there). A keyed value at a time comes from the keys around it, whatever its kind (a
-    /// path, a gradient, Source Text's hold keys, an orientation). `None` for any other
-    /// difference: the tree's structure (a group or effect added, removed or reordered, a
-    /// group's header), a static value, an expression on the layer (it can read the keyed
-    /// property at other times), roving or muted keys, a time remap or a time effect (it reads
-    /// other times), a property read at other times (an effect reading its own parameters
-    /// elsewhen, the Essential Properties, audio something draws, see [`changed_props`]; Position
-    /// under Auto-Orient Along Path; a model's animation clip): those reach the layer's whole span.
+    /// contents, text animators, layer styles… Per changed property, reaching one key before the
+    /// first changed key and one after the last (or two keys when the adjacent boundary key uses
+    /// auto-Bezier or spatial auto-Bezier tangents that depend on its neighbour), to the layer's
+    /// in or out point past the first or last key (values hold there). A keyed value at a time
+    /// comes from the keys around it, whatever its kind (a path, a gradient, Source Text's hold
+    /// keys, an orientation). `None` for any other difference: the tree's structure (a group or
+    /// effect added, removed or reordered, a group's header), a static value, an expression on
+    /// the layer (it can read the keyed property at other times), roving or muted keys, a time
+    /// remap or a time effect (it reads other times), a property read at other times (an effect
+    /// reading its own parameters elsewhen, the Essential Properties, audio something draws, see
+    /// [`changed_props`]; Position under Auto-Orient Along Path; a model's animation clip): those
+    /// reach the layer's whole span.
     pub fn keyframe_spans(&self, o: &Layer, with_markers: bool, heard: bool) -> Option<Vec<(Tick, Tick)>> {
-        let reads_time = |l: &Layer| {
-            l.props.get("timeRemap").is_some()
-                || l.props.group("effects").is_some_and(|e| {
-                    e.children.iter().any(|n| matches!(n, Node::Group(f) if matches!(&f.kind, GroupKind::Effect { effect } if reads_other_frames(effect))))
-                })
-        };
+        self.keyframe_spans_inner(o, with_markers, heard, false).map(|(spans, _)| spans)
+    }
+
+    /// Like [`Self::keyframe_spans`], but also allows plug-in effects with a bounded
+    /// [`temporal_frame_radius`], returning `(spans, radius_frames)`.
+    pub(crate) fn keyframe_spans_with_radius(&self, o: &Layer, with_markers: bool, heard: bool) -> Option<(Vec<(Tick, Tick)>, u32)> {
+        self.keyframe_spans_inner(o, with_markers, heard, true)
+    }
+
+    fn keyframe_spans_inner(&self, o: &Layer, with_markers: bool, heard: bool, allow_bounded_radius: bool) -> Option<(Vec<(Tick, Tick)>, u32)> {
+        let r_self = self.temporal_frame_radius()?;
+        let r_other = o.temporal_frame_radius()?;
+        let radius = r_self.max(r_other);
+        if !allow_bounded_radius && radius != 0 {
+            return None;
+        }
         let has_expr = |l: &Layer| {
             let mut any = false;
             l.props.walk("", &mut |_, p| any |= p.has_expression());
             any
         };
-        if reads_time(self) || reads_time(o) || has_expr(self) || has_expr(o) {
+        if has_expr(self) || has_expr(o) {
             return None;
         }
         // Everything but the property tree's contents draws the same.
@@ -515,17 +605,32 @@ impl Layer {
             let changed: Vec<Tick> =
                 p1.keys.iter().filter(|k| !p0.keys.contains(k)).chain(p0.keys.iter().filter(|k| !p1.keys.contains(k))).map(|k| k.time).collect();
             let (Some(first), Some(last)) = (changed.iter().min(), changed.iter().max()) else { continue };
-            // Two keys before the first changed one and two after the last, on either side (the
-            // first or last key when there are fewer: values hold beyond it). Past the first or
-            // last key the change reaches the in or out point (`None`).
+            let is_spatial = p1.spatial || p0.spatial;
+            let needs_neighbour =
+                |k: &effectcraft_keyframe::Keyframe| k.auto_bezier || (is_spatial && k.spatial_auto && matches!(k.value, Value::Vec2(_) | Value::Vec3(_)));
+            // Reach one key before the first changed key and one after the last, or two when the
+            // boundary key derives its tangents from its neighbour (auto-Bezier or spatial
+            // auto-Bezier). Past the first or last key the change reaches the in or out point.
             let mut lo = Some(Tick(i64::MAX));
             let mut hi = Some(Tick(i64::MIN));
             for keys in [&p1.keys, &p0.keys] {
                 let before = keys.iter().filter(|k| k.time < *first).count();
-                let back = if before == 0 { None } else { keys.get(before.saturating_sub(2)) };
+                let back = if before == 0 {
+                    None
+                } else if keys.get(before - 1).is_some_and(needs_neighbour) {
+                    keys.get(before.saturating_sub(2))
+                } else {
+                    keys.get(before - 1)
+                };
                 lo = lo.zip(back).map(|(a, k)| a.min(k.time));
                 let upto = keys.iter().filter(|k| k.time <= *last).count();
-                let ahead = if upto >= keys.len() { None } else { keys.get(upto.saturating_add(1).min(keys.len().saturating_sub(1))) };
+                let ahead = if upto >= keys.len() {
+                    None
+                } else if keys.get(upto).is_some_and(needs_neighbour) {
+                    keys.get(upto.saturating_add(1).min(keys.len().saturating_sub(1)))
+                } else {
+                    keys.get(upto)
+                };
                 hi = hi.zip(ahead).map(|(a, k)| a.max(k.time));
             }
             let (x, y) = (lo.map_or(early, |t| self.comp_time(t)), hi.map_or(late, |t| self.comp_time(t)));
@@ -534,7 +639,7 @@ impl Layer {
                 spans.push((x, y));
             }
         }
-        Some(spans)
+        Some((spans, radius))
     }
 
     /// This layer with what doesn't change its pixels at its defaults (see
@@ -656,6 +761,25 @@ pub struct Layer {
     /// Optional baked transparent 100%-resolution proxy for this layer (timeline Auto Proxy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Box<LayerProxy>>,
+    /// Collapsible layer-group folder flag (timeline grouping Null layer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_folder: bool,
+    /// Whether this group folder's children are collapsed in the Timeline (UI only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_collapsed: bool,
+    /// Enclosing `group_folder` layer id, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<LayerId>,
+    /// Optional per-group 3D renderer override (applies to this group's 3D layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_renderer: Option<crate::Renderer>,
+    /// When true on a group folder, its 3D children share the 3D space (camera/lights/transforms)
+    /// but composite strictly in timeline layer stacking order instead of depth-sorting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_layer_order_3d: bool,
+    /// Whether this layer is pinned to the top of the composition stack and cannot be dragged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_top: bool,
     /// The property tree (Masks, Effects, Transform, Text, Contents, Camera/Light options…).
     pub props: PropGroup,
 }
@@ -681,6 +805,11 @@ impl Layer {
     /// Returns this layer's active proxy when set, enabled, and containing video.
     pub fn active_proxy(&self) -> Option<&LayerProxy> {
         self.proxy.as_deref().filter(|p| p.enabled && p.footage.has_video && !p.footage.missing)
+    }
+
+    /// Whether this layer is pinned to the top of the comp stack (non-draggable).
+    pub fn is_pinned_top(&self) -> bool {
+        self.pinned_top || self.source.is_blender_settings()
     }
 }
 

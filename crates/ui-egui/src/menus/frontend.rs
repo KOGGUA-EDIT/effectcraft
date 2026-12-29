@@ -2,8 +2,16 @@ use super::{EffectcraftApp, PanelKind, Resolution, Value, json};
 
 /// Run an engine command and perform the frontend events it emitted right away.
 /// Commands that fill the internal clipboard.
-const COPY_COMMANDS: &[&str] =
-    &["edit.copy", "edit.cut", "edit.copyWithPropertyLinks", "edit.copyWithRelativePropertyLinks", "edit.copyExpressionOnly", "keys.copy", "effect.copy"];
+const COPY_COMMANDS: &[&str] = &[
+    "edit.copy",
+    "edit.cut",
+    "edit.copyWithPropertyLinks",
+    "edit.copyWithRelativePropertyLinks",
+    "edit.copyExpressionOnly",
+    "keys.copy",
+    "effect.copy",
+    "layer.style.copy",
+];
 
 /// Text for the system clipboard: copied keyframes and values as After Effects keyframe text,
 /// for other applications (#1908), else a line naming what EffectCraft copied. The system
@@ -19,6 +27,8 @@ pub(super) fn clipboard_text(s: &effectcraft_engine::Session) -> String {
         n(st.key_clipboard.iter().map(|c| c.keys.len()).sum(), "keyframe", "keyframes")
     } else if !st.effect_clipboard.is_empty() {
         n(st.effect_clipboard.len(), "effect", "effects")
+    } else if !st.style_clipboard.is_empty() {
+        n(st.style_clipboard.len(), "layer style", "layer styles")
     } else if !st.contents_clipboard.is_empty() {
         n(st.contents_clipboard.len(), "shape item", "shape items")
     } else if !st.mask_clipboard.is_empty() {
@@ -133,6 +143,9 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             ctx.copy_text(path.to_string());
             json!({"path": path})
         }
+        "i18n.exportTemplate" => export_language_template(app, &p)?,
+        "i18n.openTranslationsFolder" => open_translations_folder(app, ctx, &p)?,
+        "i18n.reloadPacks" => reload_language_packs(app)?,
         "app.checkForUpdates" | "help.checkForUpdates" => {
             crate::updates_ui::check(app);
             Value::Null
@@ -696,6 +709,9 @@ pub(super) fn file_dialog_with_presets(
         "keys.rpfCameraImport" => ("path", Ask::Open(&["json", "csv", "txt"])),
         "essential.exportTemplate" => ("path", Ask::Save("Template.ectemplate".into())),
         "essential.importTemplate" => ("path", Ask::Open(&["ectemplate"])),
+        "i18n.exportTemplate" if !params.get("toConfig").and_then(Value::as_bool).unwrap_or(false) => {
+            ("path", Ask::Save(translation_template_default(app, params)))
+        }
         "file.setProxy" => ("path", Ask::OpenFootage(&["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "exr"])),
         _ => return None,
     };
@@ -799,6 +815,121 @@ pub(super) fn preset_save_default(dir: Option<&std::path::Path>) -> std::borrow:
     }
 }
 
+fn valid_lang_code(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn template_language<'a>(app: &EffectcraftApp, p: &'a Value) -> Result<std::borrow::Cow<'a, str>, String> {
+    match p.get("language").and_then(Value::as_str) {
+        Some(raw) => {
+            if !valid_lang_code(raw) {
+                return Err(format!("invalid language code: {raw:?}"));
+            }
+            Ok(std::borrow::Cow::Borrowed(raw))
+        }
+        None => Ok(std::borrow::Cow::Borrowed(crate::i18n::language(app))),
+    }
+}
+
+fn translation_template_default(app: &EffectcraftApp, params: &Value) -> std::borrow::Cow<'static, str> {
+    let lang = params.get("language").and_then(Value::as_str).filter(|s| valid_lang_code(s)).unwrap_or_else(|| crate::i18n::language(app));
+    let name = format!("{lang}.json");
+    if cfg!(target_arch = "wasm32") {
+        return name.into();
+    }
+    let Some(dir) = app.session.config.as_ref().and_then(|c| c.dir()).map(|d| d.join("Translations")) else {
+        return name.into();
+    };
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => dir.join(&name).to_string_lossy().into_owned().into(),
+        Err(e) => {
+            log::warn!("cannot create translations folder {}: {e}", dir.display());
+            name.into()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_file_url(path: &str) -> String {
+    use std::fmt::Write as _;
+    let path = path.replace('\\', "/");
+    let mut url = String::from(if path.starts_with('/') { "file://" } else { "file:///" });
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~:@!$&'()*+,;=".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            let _ = write!(url, "%{b:02X}");
+        }
+    }
+    url
+}
+
+fn reload_language_packs(app: &mut EffectcraftApp) -> Result<Value, String> {
+    let language = crate::i18n::language(app);
+    crate::i18n::external::clear_cache();
+    app.effect_param_translations.clear_cache();
+    app.scriptui_translations.clear_cache();
+    crate::i18n::external::sync_current(language, app.session.config.as_deref());
+    app.effect_param_translations.sync_current(language, app.session.config.as_deref());
+    app.styled_language = "";
+    app.want_paint = true;
+    app.ui.status = crate::i18n::tr_args("Reloaded language packs for {}", &[&language]);
+    Ok(json!({"language": language}))
+}
+
+fn export_language_template(app: &mut EffectcraftApp, p: &Value) -> Result<Value, String> {
+    let lang = template_language(app, p)?.into_owned();
+    let text = crate::i18n::external::export_template_json(&lang);
+    let to_config = p.get("toConfig").and_then(Value::as_bool).unwrap_or(false);
+    if to_config {
+        let key = format!("Translations/{lang}.json");
+        let config = app.session.config.as_ref().ok_or("No settings store is configured")?;
+        config.write(&key, &text).map_err(|e| format!("Cannot write {key}: {e}"))?;
+        let _ = reload_language_packs(app);
+        app.ui.status = crate::i18n::tr_args("Exported language pack template to {}", &[&key]);
+        return Ok(json!({"language": lang, "configKey": key, "bytes": text.len()}));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        return Err("Saving a template file to disk is only available in the desktop app (pass `toConfig: true`)".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = p.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("A destination path is required")?;
+        let dest = std::path::Path::new(path);
+        if let Some(parent) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+        }
+        effectcraft_engine::config::atomic_write(dest, text.as_bytes()).map_err(|e| format!("Cannot write {path}: {e}"))?;
+        app.ui.status = crate::i18n::tr_args("Exported language pack template to {}", &[&path]);
+        Ok(json!({"language": lang, "path": path, "bytes": text.len()}))
+    }
+}
+
+fn open_translations_folder(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, ctx, p);
+        return Err("The web app has no local translations folder".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let rel = match p.get("scope").and_then(Value::as_str).unwrap_or("ui") {
+            "ui" => "Translations",
+            "plugins" => "Plug-ins/translations",
+            "scripts" => "Scripts/translations",
+            other => return Err(format!("unknown translations folder scope: {other:?}")),
+        };
+        let dir = app.session.config.as_ref().and_then(|c| c.dir()).ok_or("No local settings folder is configured")?;
+        let target = dir.join(rel);
+        std::fs::create_dir_all(&target).map_err(|e| format!("Cannot create {}: {e}", target.display()))?;
+        let path = target.to_string_lossy().to_string();
+        let url = local_file_url(&path);
+        ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+        Ok(json!({"path": path, "url": url}))
+    }
+}
+
 /// The dialog's answer as the command's `key` parameter (`None`: cancelled).
 fn picked_value(key: &str, paths: Vec<String>) -> Option<Value> {
     match (paths.is_empty(), key) {
@@ -887,6 +1018,15 @@ pub(crate) fn import_picked(app: &mut EffectcraftApp, id: &str, params: &Value, 
 
 /// Run command `id` with the path picked for it in parameter `key`.
 fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value, v: Value) -> Result<Value, String> {
+    if id == "i18n.exportTemplate" {
+        let mut p = params.as_object().cloned().unwrap_or_default();
+        p.insert(key.to_string(), v);
+        let r = export_language_template(app, &Value::Object(p));
+        if let Err(e) = &r {
+            app.ui.status = e.clone();
+        }
+        return r;
+    }
     if matches!(id, "file.import" | "file.importMultiple")
         && let Some(picked) = v.as_array()
         && picked.iter().filter_map(Value::as_str).any(effectcraft_engine::commands::is_aep_path)

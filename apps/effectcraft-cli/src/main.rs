@@ -373,10 +373,19 @@ fn main() {
     let cmd = args.pos.remove(0);
     let progress = cmd == "render" && piped_progress(&args);
     match run(&cmd, &args, json_out) {
-        Ok(()) if stdout_broken() => std::process::exit(1),
-        Ok(()) => {}
-        Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
+        Ok(()) if stdout_broken() => {
+            effectcraft_host::stop_helpers();
+            std::process::exit(1);
+        }
+        Ok(()) => {
+            effectcraft_host::stop_helpers();
+        }
+        Err(Failure::Usage(e)) => {
+            effectcraft_host::stop_helpers();
+            fail_usage(&diagnostic(e, progress));
+        }
         Err(Failure::Error(e)) => {
+            effectcraft_host::stop_helpers();
             if json_out {
                 say!("{}", json!({"error": e}));
             }

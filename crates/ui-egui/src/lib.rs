@@ -383,6 +383,8 @@ pub struct EffectcraftApp {
     pub tokens: Tokens,
     /// ScriptUI display strings for the active language (see [`i18n::scriptui`]).
     pub(crate) scriptui_translations: i18n::scriptui::Translations,
+    /// Effect & plug-in parameter translations for the active language (see [`i18n::effect_params`]).
+    pub(crate) effect_param_translations: i18n::effect_params::Translations,
     pub auto: automation::Registry,
     pub frames: Frames,
     pub playback: Playback,
@@ -530,8 +532,16 @@ pub struct EffectcraftApp {
     project_reload_pending: Option<(String, effectcraft_engine::project_reload::Stamp, Option<effectcraft_engine::project_reload::Stamp>)>,
     /// The worker that stamps the LUT files in use ([`Self::tick_lut_files`], #3493).
     lut_watcher: Option<effectcraft_engine::lut_reload::Watcher>,
+    /// Whether the helper progress repaint wake callback has been registered.
+    progress_wake_registered: bool,
     /// The LUT generation the frames kept were rendered at ([`effectcraft_engine::lut_reload::generation`]).
     lut_generation: u64,
+    /// The Blender watcher / Live Link stamp the frames kept were rendered at ([`Self::blender_stamp`]).
+    blender_stamp: u64,
+    /// Last synced transform/custom-prop hash per Blender layer ID (echo suppression).
+    blender_sync_hashes: std::collections::HashMap<u64, u64>,
+    /// Last wall-clock timestamp (seconds) a live transform push was sent per Blender layer ID.
+    blender_last_push: std::collections::HashMap<u64, f64>,
     /// How many times the caches were purged ([`Self::purge_stamp`]).
     purges: u64,
     /// The graphics device was lost and the window is closing (see `close_after_device_loss`);
@@ -598,6 +608,8 @@ pub struct EffectcraftApp {
     pub(crate) template_thumbs: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     /// Home ▸ Templates: the gallery, and the user template files it was listed from.
     pub(crate) template_list: Option<(Vec<String>, Vec<effectcraft_engine::templates::TemplateInfo>)>,
+    /// Active standalone external editor sessions (per-session IPC + frame exchange).
+    pub(crate) editor_sessions: panels::effect_controls::EditorSessions,
 }
 
 /// The saved workspaces in the settings store ([`effectcraft_engine::config::ConfigStore`]).

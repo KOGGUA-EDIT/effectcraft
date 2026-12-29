@@ -487,6 +487,50 @@ pub fn twirl(ui: &mut Ui, rect: Rect, open: bool, id: egui::Id, t: &Tokens) -> R
     resp
 }
 
+/// Stroke for straight 90° tree indent guide lines (`├` / `└`).
+pub fn tree_guide_stroke(t: &Tokens) -> Stroke {
+    let b = t.tree_guide_brightness.clamp(-1.0, 1.0);
+    let mix = if b <= 0.0 { 0.36 * (1.0 + b) } else { 0.36 + (0.85 - 0.36) * b };
+    if mix <= 0.005 {
+        return Stroke::NONE;
+    }
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * mix).round().clamp(0.0, 255.0) as u8;
+    let col = Color32::from_rgb(lerp(t.panel_bg.r(), t.text.r()), lerp(t.panel_bg.g(), t.text.g()), lerp(t.panel_bg.b(), t.text.b()));
+    Stroke::new(1.0, col)
+}
+
+/// Build a single continuous vertical trunk plus straight horizontal branches (`├` / `└`) with
+/// no rounded corners, snapped to half-pixels for crisp 1px lines.
+pub fn tree_guide_shape(stroke: Stroke, x: f32, top_y: f32, branches: &[(f32, f32)]) -> egui::Shape {
+    if stroke.width <= 0.0 {
+        return egui::Shape::Noop;
+    }
+    let Some(&(last_y, _)) = branches.last() else {
+        return egui::Shape::Noop;
+    };
+    let x = x.floor() + 0.5;
+    let y0 = top_y.min(last_y);
+    let y1 = last_y.floor() + 0.5;
+    let mut shapes = Vec::with_capacity(branches.len() + 1);
+    if y1 > y0 {
+        shapes.push(egui::Shape::line_segment([pos2(x, y0), pos2(x, y1)], stroke));
+    }
+    for &(cy, tx) in branches {
+        let cy = cy.floor() + 0.5;
+        if tx > x + 1.0 {
+            shapes.push(egui::Shape::line_segment([pos2(x, cy), pos2(tx, cy)], stroke));
+        }
+    }
+    egui::Shape::Vec(shapes)
+}
+
+/// Paint straight 90° tree indent guide lines (`├` / `└`) onto `painter`.
+pub fn tree_guide_lines(painter: &egui::Painter, stroke: Stroke, x: f32, top_y: f32, branches: &[(f32, f32)]) {
+    if !branches.is_empty() {
+        painter.add(tree_guide_shape(stroke, x, top_y, branches));
+    }
+}
+
 /// A flat icon toggle inside a rect (`sense`: click, or click and drag for a switch dragged
 /// over several rows).
 pub fn icon_toggle(ui: &mut Ui, rect: Rect, icon: Icon, on: bool, t: &Tokens, id: egui::Id, sense: Sense) -> Response {
@@ -1340,6 +1384,14 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
         });
         chosen
     })
+}
+
+/// The entries of a mask menu ([`popup_menu`]): None, then the layer's masks in order.
+pub fn mask_options(layer: &effectcraft_engine::project::Layer) -> Vec<String> {
+    // (a mask named "-" would be a separator)
+    let name = |n: &str| if n == "-" { "- ".to_string() } else { n.to_string() };
+    let masks = layer.masks().into_iter().flat_map(|m| m.groups().map(|g| name(&g.name)));
+    std::iter::once(crate::i18n::tr("None").to_string()).chain(masks).collect()
 }
 
 /// The drop-down for a layer-valued property (`ParamUi::Layer`): the current layer shown as
@@ -2373,5 +2425,30 @@ mod tests {
         arrow_frame(&ctx, vec![], 0.0, 0.0);
         arrow_frame(&ctx, vec![], 0.0, 0.0);
         assert!(!ctx.memory(|m| m.has_focus(id)), "a bar with no range is not a Tab stop");
+    }
+
+    #[test]
+    fn tree_guide_shape_builds_single_trunk_and_branches() {
+        let stroke = Stroke::new(1.0, egui::Color32::GRAY);
+        assert!(matches!(tree_guide_shape(stroke, 10.0, 0.0, &[]), egui::Shape::Noop));
+        let shape = tree_guide_shape(stroke, 10.2, 2.0, &[(12.3, 24.0), (32.7, 24.0), (52.1, 20.0)]);
+        let egui::Shape::Vec(segs) = shape else {
+            panic!("expected Shape::Vec");
+        };
+        assert_eq!(segs.len(), 4, "1 vertical trunk + 3 horizontal arms");
+
+        let dark = Tokens::for_kind(crate::theme::ThemeKind::Dark);
+        let default_stroke = tree_guide_stroke(&dark);
+        assert!(default_stroke.color.r() > dark.field_border.r(), "default guide should be brighter than field_border");
+
+        let mut hidden = dark;
+        hidden.tree_guide_brightness = -1.0;
+        let hidden_stroke = tree_guide_stroke(&hidden);
+        assert_eq!(hidden_stroke, Stroke::NONE);
+        assert!(matches!(tree_guide_shape(hidden_stroke, 10.0, 2.0, &[(12.0, 24.0)]), egui::Shape::Noop));
+
+        let mut bright = dark;
+        bright.tree_guide_brightness = 1.0;
+        assert!(tree_guide_stroke(&bright).color.r() > default_stroke.color.r());
     }
 }

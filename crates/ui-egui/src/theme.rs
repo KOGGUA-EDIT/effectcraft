@@ -110,6 +110,8 @@ pub struct Tokens {
     pub row_h: f32,
     /// Whether panel headers, menu bar, tools bar, and effect headers draw a vertical gradient.
     pub panel_gradients: bool,
+    /// Brightness of tree indentation guide lines (-1 hidden … 0 default … 1 brighter).
+    pub tree_guide_brightness: f32,
 }
 
 /// A vertical gradient fill (`top` → `bottom`) over `rect`.
@@ -220,6 +222,7 @@ impl Tokens {
             tab_h: 30.0,
             row_h: 19.0,
             panel_gradients: true,
+            tree_guide_brightness: 0.0,
         };
         match kind {
             ThemeKind::Dark => dark,
@@ -301,6 +304,7 @@ impl Tokens {
     pub fn from_prefs(p: &effectcraft_engine::prefs::Prefs, kind: ThemeKind) -> Tokens {
         let mut t = Tokens::for_kind(kind).with_brightness(p.appearance.brightness as f32);
         t.panel_gradients = p.appearance.panel_gradients;
+        t.tree_guide_brightness = p.appearance.tree_guide_brightness as f32;
         for (i, l) in effectcraft_color::Label::ALL.iter().enumerate() {
             let [r, g, b] = p.label_rgb(*l);
             t.labels[i] = Color32::from_rgb(r, g, b);

@@ -527,8 +527,7 @@ fn layer_auto_proxy_round_trips_prores_4444_rgba() {
     // Also set Multiply to verify live blend mode isn't double-baked onto a blank canvas.
     // Over pure blue (0, 0, 1), pure red (1, 0, 0) multiplied becomes black (0, 0, 0),
     // while transparent corners stay blue (0, 0, 1).
-    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(fg_id).unwrap().blend_mode =
-        effectcraft_engine::color::BlendMode::Multiply;
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(fg_id).unwrap().blend_mode = effectcraft_engine::color::BlendMode::Multiply;
 
     let out_path = s.start_layer_proxy(cid, fg_id).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

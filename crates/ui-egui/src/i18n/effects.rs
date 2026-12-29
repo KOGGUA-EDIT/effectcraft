@@ -114,11 +114,13 @@ pub(super) fn lookup_builtin_category(language: &str, source: &str) -> Option<&'
     catalog(language).and_then(|c| c.category(source))
 }
 
-/// The effect's name to draw: the catalog row for `id`, else the registry's `english`.
+/// The effect's name to draw: external UI override, built-in catalog row for `id`,
+/// per-plug-in `_name` override from `Plug-ins/translations/<lang>.json`, else `english`.
 pub(crate) fn name(id: &str, english: &str) -> String {
     super::external::lookup_effect(id, english)
         .map(str::to_string)
         .or_else(|| catalog(current()).and_then(|c| c.row(id)).map(|(_, translated)| translated.to_string()))
+        .or_else(|| super::effect_params::external_effect_name(id, english))
         .unwrap_or_else(|| english.to_string())
 }
 
@@ -172,7 +174,9 @@ pub(crate) fn category(source: &str) -> String {
 pub(crate) fn matches(id: &str, english: &str, query: &str) -> bool {
     english.to_lowercase().contains(query)
         || effectcraft_engine::effects::find(id).is_some_and(|spec| effectcraft_engine::effects::name_matches(spec, query))
+        || super::external::lookup_effect(id, english).is_some_and(|translated| translated.to_lowercase().contains(query))
         || catalog(current()).and_then(|c| c.row(id)).is_some_and(|(_, translated)| translated.to_lowercase().contains(query))
+        || super::effect_params::external_effect_name(id, english).is_some_and(|translated| translated.to_lowercase().contains(query))
 }
 
 /// The registry's effect names and categories `language` has no row for, for the missing-strings

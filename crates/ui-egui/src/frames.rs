@@ -1180,14 +1180,9 @@ impl Frames {
         }
     }
 
-    /// Stops the frame workers before the app exits: queued frames are dropped, running
-    /// frames are called off, and this waits up to `limit` for the frames still
-    /// rendering. Rayon's pools don't join their threads, so without it `main` returned while a
-    /// worker was still polling or reading back from the GPU, and the exit handlers that tear
-    /// the driver's device down crashed it (SIGSEGV or abort at exit). `false` if workers were
-    /// still rendering at `limit`.
+    /// Signal frame workers to stop accepting new jobs and cancel active ones without waiting.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn shutdown(&self, limit: std::time::Duration) -> bool {
+    pub fn begin_shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
         if let Ok(mut q) = self.queue.lock() {
             q.jobs.clear();
@@ -1196,6 +1191,17 @@ impl Frames {
                 r.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Stops the frame workers before the app exits: queued frames are dropped, running
+    /// frames are called off, and this waits up to `limit` for the frames still
+    /// rendering. Rayon's pools don't join their threads, so without it `main` returned while a
+    /// worker was still polling or reading back from the GPU, and the exit handlers that tear
+    /// the driver's device down crashed it (SIGSEGV or abort at exit). `false` if workers were
+    /// still rendering at `limit`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shutdown(&self, limit: std::time::Duration) -> bool {
+        self.begin_shutdown();
         let end = std::time::Instant::now() + limit;
         while self.draining.load(Ordering::SeqCst) > 0 {
             if std::time::Instant::now() >= end {
@@ -1724,6 +1730,7 @@ impl Frames {
                 |r| {
                     only && !r.urgent
                         && !r.remote
+                        && !r.has_active_helper_progress()
                         && (r.key.comp != p.series.comp || (r.background && !(r.key.same_series(&p.series) && p.ahead(&r.key).is_some())))
                 },
             );
@@ -1990,7 +1997,7 @@ impl Frames {
                         r.urgent = true;
                         r.background = false;
                     }
-                } else if r.urgent && r.key.comp == key.comp && r.key.frame != key.frame {
+                } else if r.urgent && r.key.comp == key.comp && r.key.frame != key.frame && !r.has_active_helper_progress() {
                     r.cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -2172,7 +2179,14 @@ impl Frames {
             // `urgent_pending` sees it (a remote render can't be called off, so the token is
             // never read).
             if let Ok(mut q) = self.queue.lock() {
-                q.running_cancels.push(RunningCancel { key: job.key, cancel: Arc::default(), urgent: job.urgent, background: job.background, remote: true });
+                q.running_cancels.push(RunningCancel {
+                    key: job.key,
+                    cancel: Arc::default(),
+                    urgent: job.urgent,
+                    background: job.background,
+                    remote: true,
+                    thread: None,
+                });
             }
             started += 1;
             let (key, urgent, pane) = (job.key, job.urgent, job.pane.is_some());
@@ -2364,7 +2378,14 @@ impl Worker {
             if job.urgent {
                 q.urgent_running += 1;
             }
-            q.running_cancels.push(RunningCancel { key: job.key, cancel: job.cancel.clone(), urgent: job.urgent, background: job.background, remote: false });
+            q.running_cancels.push(RunningCancel {
+                key: job.key,
+                cancel: job.cancel.clone(),
+                urgent: job.urgent,
+                background: job.background,
+                remote: false,
+                thread: Some(std::thread::current().id()),
+            });
             (job, slot)
         };
         let t0 = web_time::Instant::now();
@@ -2764,6 +2785,14 @@ struct RunningCancel {
     /// its record only tracks promotion and [`Frames::urgent_pending`]; the frame it renders is
     /// never called off.
     remote: bool,
+    /// Worker thread running this job locally, used to avoid cancelling an active helper progress render.
+    thread: Option<std::thread::ThreadId>,
+}
+
+impl RunningCancel {
+    fn has_active_helper_progress(&self) -> bool {
+        self.thread.is_some_and(effectcraft_engine::effects::plugin::thread_has_active_progress)
+    }
 }
 
 struct Queue {
@@ -2865,7 +2894,12 @@ fn drop_superseded_requeues(q: &mut Queue, inflight: &mut HashSet<FrameKey>, key
 /// (both background caching and look-ahead prefetch), and drop their pending replacements.
 fn drop_inactive_comp_jobs(q: &mut Queue, inflight: &mut HashSet<FrameKey>) {
     let active = q.active_comp;
-    drop_jobs(q, inflight, |j| !j.urgent && Some(j.key.comp) != active, |r| !r.urgent && !r.remote && Some(r.key.comp) != active);
+    drop_jobs(
+        q,
+        inflight,
+        |j| !j.urgent && Some(j.key.comp) != active,
+        |r| !r.urgent && !r.remote && !r.has_active_helper_progress() && Some(r.key.comp) != active,
+    );
     // Drop pending replacements for inactive comps so they do not start once their called-off
     // renders finish.
     drop_requeues(q, inflight, active);

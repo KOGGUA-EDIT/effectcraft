@@ -757,12 +757,14 @@ fn hash_blend_spans(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
 /// at the context time. The static structure is hashed separately.
 /// Mix the collapsed-instance overrides that target `layer` into a cache key. They replace values
 /// without editing the layer, so a key without them would reuse another instance's buffer.
-fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
+fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, keep_keys: bool) {
     for o in ctx.property_overrides.iter().filter(|o| o.layer == layer.id) {
         o.prop.hash(h);
         o.font.hash(h);
-        hash_debug(h, &o.value);
-        hash_debug(h, &o.keys);
+        if keep_keys {
+            hash_debug(h, &o.value);
+            hash_debug(h, &o.keys);
+        }
         // The stored value belongs to the outer context. The nested layer can be compared with
         // its previous frame while that value stays fixed, so hash the effective value at the
         // target layer's exact time as well.
@@ -773,6 +775,118 @@ fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     for m in ctx.media_overrides.iter().filter(|m| m.layer == layer.id) {
         m.item.hash(h);
     }
+}
+
+fn hash_node_evaluated(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, node: &Node, keep_keys: bool) {
+    if keep_keys {
+        hash_debug(h, node);
+        if let Node::Group(g) = node {
+            hash_values(h, ctx, layer, g);
+        }
+        return;
+    }
+    match node {
+        Node::Prop(p) => {
+            p.uid.hash(h);
+            p.match_id.hash(h);
+            p.name.hash(h);
+            hash_debug(h, &p.ui);
+            p.spatial.hash(h);
+            p.hold_only.hash(h);
+            p.three_d_only.hash(h);
+            p.two_d_only.hash(h);
+            p.shown_dims.hash(h);
+            p.static_only.hash(h);
+            p.value_scale.map(f64::to_bits).hash(h);
+            hash_debug(h, &ctx.value(layer, p));
+        }
+        Node::Group(g) => hash_group_evaluated(h, ctx, layer, g, false, None),
+    }
+}
+
+fn hash_group_evaluated(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup, keep_keys: bool, max_groups: Option<usize>) {
+    if keep_keys {
+        match max_groups {
+            None => {
+                hash_debug(h, g);
+                hash_values(h, ctx, layer, g);
+            }
+            Some(n) => {
+                let mut first = g.clone();
+                let mut seen = 0;
+                first.children.retain(|e| match e {
+                    Node::Prop(_) => true,
+                    Node::Group(_) => {
+                        seen += 1;
+                        seen <= n
+                    }
+                });
+                hash_debug(h, &first);
+                hash_values(h, ctx, layer, &first);
+            }
+        }
+        return;
+    }
+    g.uid.hash(h);
+    g.match_id.hash(h);
+    g.name.hash(h);
+    hash_debug(h, &g.kind);
+    g.enabled.hash(h);
+    g.label.hash(h);
+    let mut seen = 0usize;
+    for child in &g.children {
+        if let Some(n) = max_groups
+            && matches!(child, Node::Group(_))
+        {
+            seen += 1;
+            if seen > n {
+                continue;
+            }
+        }
+        hash_node_evaluated(h, ctx, layer, child, false);
+    }
+}
+
+pub(super) fn has_uncached_plugin(layer: &Layer, effects: EffectScope) -> bool {
+    if effects == EffectScope::Footprint || !layer.switches.effects {
+        return false;
+    }
+    let limit = match effects {
+        EffectScope::All => usize::MAX,
+        EffectScope::First(n) => n,
+        EffectScope::Footprint => return false,
+    };
+    layer.effects().is_some_and(|fx| {
+        fx.groups().take(limit).any(|g| {
+            g.enabled
+                && matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect }
+                    if !effect.starts_with("ec.") && effectcraft_effects::plugin::is_uncached(effect))
+        })
+    })
+}
+
+/// Whether the layer's cache key must include full keyframe/expression structure (not just the
+/// current frame's evaluated values).
+pub(super) fn layer_needs_key_history(layer: &Layer, effects: Option<usize>) -> bool {
+    if reads_other_times(layer, effects) || per_character_expressions(layer) {
+        return true;
+    }
+    if layer.switches.effects
+        && let Some(fx) = layer.effects()
+    {
+        return fx.groups().take(effects.unwrap_or(usize::MAX)).any(|g| {
+            g.enabled
+                && matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect }
+                    if effect.starts_with("ec.sim.")
+                        || effect == "ec.paint.paint"
+                        || matches!(
+                            effect.as_str(),
+                            "ec.generate.writeon" | "ec.generate.radiowaves" | "ec.distort.transform" | "ec.color.colorstabilizer"
+                        )
+                        || (!effect.starts_with("ec.") && effectcraft_effects::plugin::reads_param_history(effect)))
+        });
+    }
+    false
 }
 
 fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
@@ -916,9 +1030,16 @@ fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, f
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
 fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
-    if layer.active_proxy().is_some() {
+    if layer.active_proxy().is_some() || has_uncached_plugin(layer, effects) {
         return None;
     }
+    let limit = match effects {
+        EffectScope::All => None,
+        EffectScope::First(n) => Some(n),
+        EffectScope::Footprint => Some(0),
+    };
+    let keep_keys = layer_needs_key_history(layer, limit);
+    let mask_blur = mask_motion_blur(layer, blur);
     let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
@@ -977,7 +1098,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     // Collapsed-instance overrides replace values without editing the nested layer, so mix them
     // into the key: a Font override, effect parameter or any other source-affecting override
     // must not reuse another instance's processed buffer.
-    hash_overrides(&mut h, ctx, layer);
+    hash_overrides(&mut h, ctx, layer, keep_keys);
     hash_debug(&mut h, &layer.source);
     // (Audio, Lock and Shy don't change pixels.)
     hash_debug(&mut h, &layer.switches.pixels());
@@ -991,6 +1112,11 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
         ctx.comp.shutter_angle.to_bits().hash(&mut h);
         ctx.comp.shutter_phase.to_bits().hash(&mut h);
         ctx.comp.motion_blur_samples.hash(&mut h);
+    }
+    // Masks that belong to effects don't cut the source, whichever of the effects this key covers.
+    for uid in effectcraft_project::effect_masks::released(layer) {
+        0x7265_6c65_6173_6564_u64.hash(&mut h);
+        uid.hash(&mut h);
     }
     for c in &layer.props.children {
         // Transform is applied later; Layer Styles are keyed separately (see [`styles_key`]).
@@ -1009,25 +1135,19 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
                 continue;
             }
             if let EffectScope::First(n) = effects {
-                let mut first = g.clone();
-                let mut seen = 0;
-                first.children.retain(|e| match e {
-                    Node::Prop(_) => true,
-                    Node::Group(_) => {
-                        seen += 1;
-                        seen <= n
-                    }
-                });
-                hash_debug(&mut h, &first);
-                hash_values(&mut h, ctx, layer, &first);
+                hash_group_evaluated(&mut h, ctx, layer, g, keep_keys, Some(n));
                 continue;
             }
         }
-        // Static structure: values, keyframes, expressions, enabled flags, effect ids, modes.
-        hash_debug(&mut h, c);
-        if let Node::Group(g) = c {
-            hash_values(&mut h, ctx, layer, g);
+        if let Node::Group(g) = c
+            && g.match_id == "masks"
+        {
+            hash_group_evaluated(&mut h, ctx, layer, g, keep_keys || mask_blur, None);
+            continue;
         }
+        // Evaluated values at the context time (full keyframe/expression structure only when the
+        // layer reads parameter history or other times).
+        hash_node_evaluated(&mut h, ctx, layer, c, keep_keys);
     }
     // Paint strokes appear and disappear with their Duration spans (not property values).
     // A footprint does not include them.
@@ -1086,15 +1206,13 @@ fn reads_comp_scene(layer: &Layer) -> bool {
 }
 
 /// Cache key for the styled layer (content key + the layer's blend mode, which decides whether
-/// the outside of a Stroke is in the body or a pass + the Layer Styles group: structure, eye
-/// switches, values, keyframes, expressions and their values at the context time — Global Light
-/// included, as every layer mirrors it in its Blending Options).
+/// the outside of a Stroke is in the body or a pass + the Layer Styles group evaluated at the
+/// context time — Global Light included, as every layer mirrors it in its Blending Options).
 pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
     let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
     layer.blend_mode.hash(&mut h);
     if let Some(g) = layer.layer_styles() {
-        hash_debug(&mut h, g);
-        hash_values(&mut h, ctx, layer, g);
+        hash_group_evaluated(&mut h, ctx, layer, g, false, None);
     }
     h.finish()
 }
@@ -1422,5 +1540,97 @@ mod shared_insert_tests {
         same.note_all(&first);
         let _ = r.keep(Some(3), buf(), &files(1));
         assert!(same.files().is_complete());
+    }
+
+    #[test]
+    fn editing_second_segment_keeps_first_segment_layer_key_and_hits_cache() {
+        use effectcraft_color::Label;
+        use effectcraft_keyframe::{Keyframe, Value};
+        use effectcraft_project::build::Ids;
+        use effectcraft_project::{Comp, ItemKind, LayerSource, Solid, build};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let make_scene = |k2: f64| {
+            let mut p = effectcraft_project::Project::default();
+            let comp = Comp::new(32, 32, FrameRate::FPS_30, Tick::from_seconds_f64(3.0));
+            let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+            let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [0.5, 0.5, 0.5], width: 32, height: 32, pixel_aspect: 1.0 }));
+            let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (32, 32), None);
+            let spec = effectcraft_effects::find("ec.color.exposure").unwrap();
+            let mut next = p.next_id;
+            let mut fx = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [32.0, 32.0]);
+            p.next_id = next;
+            fx.prop_mut("master/exposure").unwrap().keys = vec![
+                Keyframe::new(Tick::from_seconds_f64(0.0), Value::Scalar(0.0)),
+                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(1.0)),
+                Keyframe::new(Tick::from_seconds_f64(2.0), Value::Scalar(k2)),
+            ];
+            l.props.sub_mut("effects").unwrap().children.push(fx.into());
+            p.comp_mut(cid).unwrap().layers.push(l);
+            (p, cid)
+        };
+
+        let (p0, c0) = make_scene(0.0);
+        let (p1, c1) = make_scene(3.0);
+        let key_at = |p: &effectcraft_project::Project, cid, t: f64| {
+            let comp = p.comp(cid).unwrap();
+            let ctx = crate::EvalCtx::new(p, cid, comp, Tick::from_seconds_f64(t));
+            super::layer_key(&ctx, &comp.layers[0], 1.0, false, false).unwrap()
+        };
+
+        let seg1_before = key_at(&p0, c0, 0.5);
+        let seg1_after = key_at(&p1, c1, 0.5);
+        assert_eq!(seg1_before, seg1_after, "segment 1 keeps identical layer key when segment 2 changes");
+        let seg2_before = key_at(&p0, c0, 1.5);
+        let seg2_after = key_at(&p1, c1, 1.5);
+        assert_ne!(seg2_before, seg2_after, "segment 2 gets a new layer key");
+
+        // Write-on reads parameter history: editing key 2 conservatively changes segment 1's key.
+        let mut pw0 = p0.clone();
+        let mut pw1 = p1.clone();
+        for pw in [&mut pw0, &mut pw1] {
+            let spec = effectcraft_effects::find("ec.generate.writeon").unwrap();
+            let mut next = pw.next_id;
+            let fx = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [32.0, 32.0]);
+            pw.next_id = next;
+            pw.comp_mut(c0).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(fx.into());
+        }
+        assert_ne!(key_at(&pw0, c0, 0.5), key_at(&pw1, c0, 0.5), "write-on keeps keyframe history in layer key");
+    }
+
+    #[test]
+    fn mask_motion_blur_keeps_keyframe_history_in_layer_key() {
+        use effectcraft_color::Label;
+        use effectcraft_keyframe::{Keyframe, ShapePath, Value};
+        use effectcraft_project::build::Ids;
+        use effectcraft_project::{Comp, ItemKind, LayerSource, MaskMode, MaskMotionBlur, Solid, build};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let make_masked = |k2_x: f64, mb: MaskMotionBlur| {
+            let mut p = effectcraft_project::Project::default();
+            let comp = Comp::new(32, 32, FrameRate::FPS_30, Tick::from_seconds_f64(3.0));
+            let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+            let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 32, height: 32, pixel_aspect: 1.0 }));
+            let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (32, 32), None);
+            let mut next = p.next_id;
+            let mut mask = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([0.0, 0.0], 10.0, 10.0), MaskMode::Add, [255, 255, 0]);
+            p.next_id = next;
+            if let effectcraft_project::GroupKind::Mask { motion_blur, .. } = &mut mask.kind {
+                *motion_blur = mb;
+            }
+            mask.prop_mut("path").unwrap().keys = vec![
+                Keyframe::new(Tick::from_seconds_f64(0.0), Value::Path(ShapePath::rect([0.0, 0.0], 10.0, 10.0))),
+                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Path(ShapePath::rect([5.0, 0.0], 10.0, 10.0))),
+                Keyframe::new(Tick::from_seconds_f64(2.0), Value::Path(ShapePath::rect([k2_x, 0.0], 10.0, 10.0))),
+            ];
+            l.props.sub_mut("masks").unwrap().children.push(mask.into());
+            p.comp_mut(cid).unwrap().layers.push(l);
+            let comp = p.comp(cid).unwrap();
+            let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(0.5));
+            super::layer_key(&ctx, &comp.layers[0], 1.0, false, true).unwrap()
+        };
+
+        assert_eq!(make_masked(10.0, MaskMotionBlur::Off), make_masked(20.0, MaskMotionBlur::Off));
+        assert_ne!(make_masked(10.0, MaskMotionBlur::On), make_masked(20.0, MaskMotionBlur::On));
     }
 }

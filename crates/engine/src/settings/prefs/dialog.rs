@@ -196,6 +196,7 @@ pub fn pages() -> Vec<Page> {
                 s("appearance.brightness", "Brightness", Kind::Slider(-1.0, 1.0), true),
                 s("appearance.uiScale", "UI Scale", Kind::Int(75, 200, "%"), true),
                 s("appearance.panelGradients", "Panel Gradients", B, true),
+                s("appearance.treeGuideBrightness", "Tree Guide Brightness", Kind::Slider(-1.0, 1.0), true),
                 s("appearance.quickApplyAtPointer", "Open Quick Apply Near the Pointer", B, true),
                 Section("Labels and Colors"),
                 s("appearance.useLabelColorForHandles", "Use Label Color for Layer Handles and Paths", B, true),

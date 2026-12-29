@@ -797,7 +797,7 @@ fn plan_source(
         // pixels (3.12).
         LayerSource::Camera => (LayerSrc::Camera(Box::new(crate::export::camlight::plan_camera(layer, comp.width, &what("camera"), col))), (1, 1)),
         LayerSource::Light { kind } => (LayerSrc::Light(Box::new(crate::export::camlight::plan_light(layer, *kind, &what("light"), col)?)), (1, 1)),
-        LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } => {
+        LayerSource::Model { .. } | LayerSource::Primitive { .. } | LayerSource::Blender { .. } | LayerSource::BlenderSettings => {
             col.lose(LossCategory::ModelLayers, what("3D layer"));
             return None;
         }

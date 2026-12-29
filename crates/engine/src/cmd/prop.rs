@@ -572,6 +572,64 @@ fn toggle_key_selected(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.set")?;
+    // Sync group_folder's `groupOptions` properties bidirectionally with `Layer::group_renderer`
+    // and `Layer::group_layer_order_3d` (and the pinned Blender Settings layer).
+    if let Some(l) = s.project.comp(cid).and_then(|c| c.layer(lid))
+        && l.group_folder
+        && let Some(go) = l.props.sub("groupOptions")
+        && let Some(match_id) = go.children.iter().find_map(|c| (c.uid() == uid).then(|| c.match_id().to_string()))
+        && matches!(match_id.as_str(), "renderer" | "layerOrder3d")
+    {
+        let v = p.get("value").ok_or_else(|| bad("prop.set", "missing `value`"))?.clone();
+        return match match_id.as_str() {
+            "renderer" => {
+                let idx = if let Some(n) = v.as_u64() {
+                    (n as usize).min(3)
+                } else if let Some(n) = v.as_f64() {
+                    (n.round().max(0.0) as usize).min(3)
+                } else if let Some(s) = v.as_str() {
+                    match s.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+                        "classic3d" | "classic" => 1,
+                        "advanced3d" | "advanced" => 2,
+                        "blender3d" | "blender" => 3,
+                        _ => 0,
+                    }
+                } else {
+                    return Err(bad("prop.set", format!("can't use {v} for 3D Renderer")));
+                };
+                let renderer = super::layer::groups::enum_to_renderer(idx);
+                s.edit("Group 3D Settings", merge_p(p), |proj, _| {
+                    let mut next = proj.next_id;
+                    let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+                    let Some(layer) = comp.layers.iter_mut().find(|l| l.id == lid) else {
+                        return Err(bad("prop.set", "layer vanished"));
+                    };
+                    layer.group_renderer = renderer;
+                    super::layer::groups::ensure_group_options_props(layer, &mut next);
+                    proj.next_id = next;
+                    crate::cmd::model3d::sync_comp_blender_settings_layer(proj, cid);
+                    Ok(())
+                })?;
+                Ok(json!(idx))
+            }
+            _ => {
+                let b = v.as_bool().ok_or_else(|| bad("prop.set", format!("can't use {v} for Layer-Order 3D")))?;
+                s.edit("Group 3D Settings", merge_p(p), |proj, _| {
+                    let mut next = proj.next_id;
+                    let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+                    let Some(layer) = comp.layers.iter_mut().find(|l| l.id == lid) else {
+                        return Err(bad("prop.set", "layer vanished"));
+                    };
+                    layer.group_layer_order_3d = b;
+                    super::layer::groups::ensure_group_options_props(layer, &mut next);
+                    proj.next_id = next;
+                    crate::cmd::model3d::sync_comp_blender_settings_layer(proj, cid);
+                    Ok(())
+                })?;
+                Ok(json!(b))
+            }
+        };
+    }
     // Position with Separate Dimensions: write the X/Y/Z Position properties instead.
     if let Some(l) = s.project.comp(cid).and_then(|c| c.layer(lid))
         && let Some(tr) = l.transform()

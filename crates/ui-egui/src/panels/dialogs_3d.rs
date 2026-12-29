@@ -34,6 +34,10 @@ pub struct LightDraft {
     pub intensity: f64,
     pub cone_angle: f64,
     pub cone_feather: f64,
+    pub area_shape: usize,
+    pub area_size: f64,
+    pub area_size_y: f64,
+    pub area_spread: f64,
     pub falloff: usize,
     pub radius: f64,
     pub falloff_distance: f64,
@@ -43,6 +47,7 @@ pub struct LightDraft {
 }
 
 const FALLOFFS: [&str; 3] = ["None", "Smooth", "Inverse Square Clamped"];
+const AREA_SHAPES: [&str; 4] = ["Rectangle", "Square", "Disk", "Ellipse"];
 
 /// Whether a light type has Falloff options (distance attenuation): image-based Environment
 /// lights and Ambient come from no one place, so they have none.
@@ -128,6 +133,10 @@ pub fn open_light(app: &mut EffectcraftApp, layer: Option<u64>) -> Result<(), St
                 intensity: f("intensity", 100.0),
                 cone_angle: f("coneAngle", 90.0),
                 cone_feather: f("coneFeather", 50.0),
+                area_shape: v("shape").map(|x| x.as_enum() as usize).unwrap_or(0).min(3),
+                area_size: f("size", 200.0),
+                area_size_y: f("sizeY", 200.0),
+                area_spread: f("spread", 180.0),
                 falloff: v("falloff").map(|x| x.as_enum() as usize).unwrap_or(0).min(2),
                 radius: f("radius", 500.0),
                 falloff_distance: f("falloffDistance", 500.0),
@@ -146,6 +155,10 @@ pub fn open_light(app: &mut EffectcraftApp, layer: Option<u64>) -> Result<(), St
                 intensity: 100.0,
                 cone_angle: 90.0,
                 cone_feather: 50.0,
+                area_shape: 0,
+                area_size: 200.0,
+                area_size_y: 200.0,
+                area_spread: 180.0,
                 falloff: 0,
                 radius: 500.0,
                 falloff_distance: 500.0,
@@ -335,6 +348,26 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.cone_feather).range(0.0..=100.0).suffix(" %")));
                 ui.end_row();
             }
+            if d.kind == LightKind::Area {
+                ui.label(tr("Shape"));
+                egui::ComboBox::from_id_salt("light-area-shape").selected_text(tr(AREA_SHAPES[d.area_shape.min(3)])).show_ui(ui, |ui| {
+                    for (i, s) in AREA_SHAPES.iter().enumerate() {
+                        ui.selectable_value(&mut d.area_shape, i, tr(s));
+                    }
+                });
+                ui.end_row();
+                ui.label(tr("Width"));
+                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.area_size).range(1.0..=100000.0).suffix(" px")));
+                ui.end_row();
+                if matches!(d.area_shape, 0 | 3) {
+                    ui.label(tr("Height"));
+                    ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.area_size_y).range(1.0..=100000.0).suffix(" px")));
+                    ui.end_row();
+                }
+                ui.label(tr("Spread"));
+                ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.area_spread).range(1.0..=180.0).suffix("°")));
+                ui.end_row();
+            }
             if falls_off(d.kind) {
                 ui.label(tr("Falloff"));
                 egui::ComboBox::from_id_salt("light-falloff").selected_text(FALLOFFS[d.falloff.min(2)]).show_ui(ui, |ui| {
@@ -410,6 +443,12 @@ fn light_command(d: &LightDraft) -> (&'static str, Value) {
     if kind == LightKind::Spot {
         p["coneAngle"] = json!(d.cone_angle);
         p["coneFeather"] = json!(d.cone_feather);
+    }
+    if kind == LightKind::Area {
+        p["shape"] = json!(d.area_shape.min(3));
+        p["size"] = json!(d.area_size);
+        p["sizeY"] = json!(d.area_size_y);
+        p["spread"] = json!(d.area_spread);
     }
     if falls_off(kind) {
         p["falloff"] = json!(d.falloff);

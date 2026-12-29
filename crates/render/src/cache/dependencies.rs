@@ -99,7 +99,7 @@ impl Dependencies<'_> {
         hash_debug(self.h, layer);
         // An overridden clip plays on the layer clock and a keyed one from its key: the same
         // selection at the same time can pose differently.
-        super::hash_overrides(self.h, ctx, layer);
+        super::hash_overrides(self.h, ctx, layer, true);
         hash_values(self.h, ctx, layer, &layer.props);
         hash_debug(self.h, &ctx.world_matrix(layer));
         if let Some(item) = layer.source.item() {
@@ -156,7 +156,7 @@ impl Dependencies<'_> {
                     return None;
                 }
                 hash_debug(self.h, l);
-                super::hash_overrides(self.h, ctx, l);
+                super::hash_overrides(self.h, ctx, l, true);
             }
         }
         Some(())
@@ -176,18 +176,30 @@ impl Dependencies<'_> {
             self.soloed_model(ctx, layer)?;
             return Some(());
         }
+        if super::has_uncached_plugin(layer, super::EffectScope::All) {
+            return None;
+        }
         self.remaining = self.remaining.checked_sub(1)?;
         if (self.other_times || super::reads_other_times(layer, None)) && super::has_expression(&layer.props) {
             return None;
         }
         self.path.push(id);
-        // Include transforms/parents as well as pixels: selected-layer anchors and
-        // continuously rasterized sources can depend on them.
-        hash_debug(self.h, layer);
-        // A referenced layer's static values can be overridden by the collapsed instance without
-        // editing it (`hash_values` only sees animated ones), so the owner's key needs them too.
-        super::hash_overrides(self.h, ctx, layer);
-        hash_values(self.h, ctx, layer, &layer.props);
+        let keep_keys = self.other_times || super::layer_needs_key_history(layer, None);
+        if keep_keys {
+            // Include transforms/parents as well as pixels: selected-layer anchors and
+            // continuously rasterized sources can depend on them.
+            hash_debug(self.h, layer);
+            // A referenced layer's static values can be overridden by the collapsed instance without
+            // editing it (`hash_values` only sees animated ones), so the owner's key needs them too.
+            super::hash_overrides(self.h, ctx, layer, true);
+            hash_values(self.h, ctx, layer, &layer.props);
+        } else {
+            let mut shell = layer.clone();
+            shell.props.children.clear();
+            hash_debug(self.h, &shell);
+            super::hash_overrides(self.h, ctx, layer, false);
+            super::hash_group_evaluated(self.h, ctx, layer, &layer.props, false, None);
+        }
         hash_debug(self.h, &ctx.world_matrix(layer));
         // A cached owner never runs this layer's effects, so the comp camera and lights its
         // scene-reading effects see belong in the owner's key too (#1252).

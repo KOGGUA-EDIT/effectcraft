@@ -303,3 +303,206 @@ fn classic_and_advanced_3d_never_invoke_blender() {
         assert_eq!(opaque_ratio(&img), 0.0, "{renderer_id} must not draw Blender scene layers");
     }
 }
+
+const SETUP_FEATURES_BLEND_PY: &str = r#"
+import math, sys
+import bpy
+
+out_path = sys.argv[-1]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+world = bpy.data.worlds.new("DarkWorld")
+bpy.context.scene.world = world
+world.use_nodes = True
+bg = world.node_tree.nodes.get("Background")
+if bg:
+    bg.inputs["Color"].default_value = (0.04, 0.04, 0.05, 1.0)
+    bg.inputs["Strength"].default_value = 0.25
+
+bpy.ops.mesh.primitive_plane_add(size=20.0, location=(0.0, 0.0, -1.0))
+ground = bpy.context.active_object
+ground.name = "Ground"
+gmat = bpy.data.materials.new("GroundMat")
+gmat.use_nodes = True
+gbsdf = gmat.node_tree.nodes.get("Principled BSDF")
+gbsdf.inputs["Base Color"].default_value = (0.8, 0.8, 0.82, 1.0)
+gbsdf.inputs["Roughness"].default_value = 0.9
+ground.data.materials.append(gmat)
+
+bpy.ops.mesh.primitive_cube_add(size=1.4, location=(0.0, 0.0, 0.0))
+cube = bpy.context.active_object
+cube.name = "HeroCube"
+cmat = bpy.data.materials.new("CubeMat")
+cmat.use_nodes = True
+cbsdf = cmat.node_tree.nodes.get("Principled BSDF")
+cbsdf.inputs["Base Color"].default_value = (0.85, 0.2, 0.15, 1.0)
+cbsdf.inputs["Roughness"].default_value = 0.35
+cube.data.materials.append(cmat)
+
+bpy.ops.object.light_add(type="POINT", location=(2.5, -2.5, 4.0))
+key = bpy.context.active_object
+key.data.energy = 80.0
+
+bpy.ops.object.empty_add(type="PLAIN_AXES", location=(0.0, 0.0, 0.0))
+ctrl = bpy.context.active_object
+ctrl.name = "CtrlEmpty"
+ctrl["Cube_Scale"] = 1.0
+ui = ctrl.id_properties_ui("Cube_Scale")
+ui.update(min=0.2, max=3.0, soft_min=0.2, soft_max=3.0)
+
+for idx in range(3):
+    drv = cube.driver_add("scale", idx).driver
+    drv.type = "AVERAGE"
+    var = drv.variables.new()
+    var.name = "s"
+    var.targets[0].id = ctrl
+    var.targets[0].data_path = '["Cube_Scale"]'
+
+bpy.ops.wm.save_as_mainfile(filepath=out_path)
+"#;
+
+#[test]
+fn blender_area_world_shadow_only_transform_object_cache_and_custom_props() {
+    let Some(blender) = find_blender() else {
+        eprintln!("skipping blender feature test: blender not found");
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let blend = dir.path().join("features.blend");
+    let script = dir.path().join("setup_features.py");
+    std::fs::write(&script, SETUP_FEATURES_BLEND_PY).unwrap();
+    let status = Command::new(&blender)
+        .args(["--background", "--factory-startup", "--python"])
+        .arg(&script)
+        .arg("--")
+        .arg(&blend)
+        .status()
+        .expect("run blender feature setup");
+    assert!(status.success(), "blender feature setup failed");
+
+    let mut s = effectcraft_host::headless_session();
+    let comp_res =
+        s.execute("comp.new", json!({"name": "Features", "width": 320, "height": 180, "frameRate": 24, "duration": 2.0, "renderer": "blender3d"})).unwrap();
+    let cid = ItemId(comp_res["comp"].as_u64().unwrap());
+    let bl_res = s.execute("layer.newBlender", json!({"comp": cid.0, "path": blend.to_string_lossy()})).unwrap();
+    let bl_lid = LayerId(bl_res["layer"].as_u64().unwrap());
+    s.execute("prop.set", json!({"comp": cid.0, "layer": bl_lid.0, "path": "blenderOptions/samples", "value": 4})).unwrap();
+
+    let cam_res = s.execute("layer.newCamera", json!({"comp": cid.0, "name": "Cam"})).unwrap();
+    let cam_lid = LayerId(cam_res["layer"].as_u64().unwrap());
+    s.execute("prop.set", json!({"comp": cid.0, "layer": cam_lid.0, "path": "transform/position", "value": [200.0, -120.0, -560.0]})).unwrap();
+    s.execute("prop.set", json!({"comp": cid.0, "layer": cam_lid.0, "path": "transform/poi", "value": [160.0, 100.0, 0.0]})).unwrap();
+
+    let base = render_comp(&s, cid, Tick::ZERO);
+    assert!(opaque_ratio(&base) > 0.2, "baseline should render scene geometry");
+
+    // 1) Area light + roll + Ambient + Environment world sync.
+    let area_res = s
+        .execute(
+            "layer.newLight",
+            json!({
+                "comp": cid.0,
+                "kind": "Area",
+                "name": "Softbox",
+                "shape": "Rectangle",
+                "size": 260.0,
+                "sizeY": 100.0,
+                "spread": 70.0,
+                "intensity": 300.0,
+                "color": [0.2, 0.9, 1.0],
+                "castsShadows": true
+            }),
+        )
+        .unwrap();
+    let area_lid = LayerId(area_res["layer"].as_u64().unwrap());
+    s.execute("prop.set", json!({"comp": cid.0, "layer": area_lid.0, "path": "transform/position", "value": [-40.0, -140.0, -240.0]})).unwrap();
+    s.execute("prop.set", json!({"comp": cid.0, "layer": area_lid.0, "path": "transform/rotation", "value": 45.0})).unwrap();
+    let with_area = render_comp(&s, cid, Tick::ZERO);
+    let area_diff = mean_abs_diff(&base, &with_area);
+    eprintln!("BLENDER_AREA_DIFF={area_diff:.4}");
+    assert!(area_diff > 0.01, "Area light must visibly illuminate Blender scene (diff={area_diff})");
+
+    let amb_res = s.execute("layer.newLight", json!({"comp": cid.0, "kind": "Ambient", "name": "Amb", "intensity": 140.0, "color": [0.3, 0.5, 1.0]})).unwrap();
+    let amb_lid = LayerId(amb_res["layer"].as_u64().unwrap());
+    let with_amb = render_comp(&s, cid, Tick::ZERO);
+    let amb_diff = mean_abs_diff(&with_area, &with_amb);
+    eprintln!("BLENDER_AMBIENT_DIFF={amb_diff:.4}");
+    assert!(amb_diff > 0.01, "Ambient light must affect Blender World (diff={amb_diff})");
+
+    let env_res =
+        s.execute("layer.newLight", json!({"comp": cid.0, "kind": "Environment", "name": "Env", "intensity": 180.0, "color": [1.0, 0.6, 0.2]})).unwrap();
+    let env_lid = LayerId(env_res["layer"].as_u64().unwrap());
+    let with_env = render_comp(&s, cid, Tick::ZERO);
+    let env_diff = mean_abs_diff(&with_amb, &with_env);
+    eprintln!("BLENDER_ENV_DIFF={env_diff:.4}");
+    assert!(env_diff > 0.01, "Environment light must affect Blender World (diff={env_diff})");
+    s.execute("layer.setSwitch", json!({"comp": cid.0, "layers": [amb_lid.0, env_lid.0], "switch": "video", "value": false})).unwrap();
+
+    // 2) Casts Shadows = Only (invisible shadow flag) in EEVEE.
+    let flag_res = s.execute("layer.newSolid", json!({"comp": cid.0, "name": "Flag", "color": "#00ff00", "width": 180, "height": 180})).unwrap();
+    let flag_lid = LayerId(flag_res["layer"].as_u64().unwrap());
+    s.execute("layer.setSwitch", json!({"comp": cid.0, "layers": [flag_lid.0], "switch": "threeD", "value": true})).unwrap();
+    s.execute("prop.set", json!({"comp": cid.0, "layer": flag_lid.0, "path": "transform/position", "value": [160.0, 40.0, -140.0]})).unwrap();
+    s.execute("prop.set", json!({"comp": cid.0, "layer": flag_lid.0, "path": "transform/rotationX", "value": 35.0})).unwrap();
+
+    s.execute("prop.set", json!({"comp": cid.0, "layer": flag_lid.0, "path": "materialOptions/castsShadows", "value": 0})).unwrap();
+    let flag_off = render_comp(&s, cid, Tick::ZERO);
+    s.execute("prop.set", json!({"comp": cid.0, "layer": flag_lid.0, "path": "materialOptions/castsShadows", "value": 1})).unwrap();
+    let flag_on = render_comp(&s, cid, Tick::ZERO);
+    s.execute("prop.set", json!({"comp": cid.0, "layer": flag_lid.0, "path": "materialOptions/castsShadows", "value": 2})).unwrap();
+    let flag_only = render_comp(&s, cid, Tick::ZERO);
+
+    let on_vs_only = mean_abs_diff(&flag_on, &flag_only);
+    let off_vs_only = mean_abs_diff(&flag_off, &flag_only);
+    let off_vs_on = mean_abs_diff(&flag_off, &flag_on);
+    eprintln!(
+        "BLENDER_SHADOW_ONLY on_vs_only={on_vs_only:.4} off_vs_only={off_vs_only:.4} off_vs_on={off_vs_on:.4} opq=({:.3},{:.3},{:.3})",
+        opaque_ratio(&flag_off),
+        opaque_ratio(&flag_on),
+        opaque_ratio(&flag_only)
+    );
+    assert!(on_vs_only > 0.02, "Casts Shadows = Only must hide the card itself from camera");
+    assert!(off_vs_only > 0.005, "Casts Shadows = Only must differ from Off (card should still cast shadow)");
+
+    // Hide card before Transform Object & Custom Props checks.
+    s.execute("layer.setSwitch", json!({"comp": cid.0, "layers": [flag_lid.0], "switch": "video", "value": false})).unwrap();
+
+    // 3) Transform Object mode moves HeroCube in world space while lights stay fixed.
+    s.execute("prop.set", json!({"comp": cid.0, "layer": bl_lid.0, "path": "blenderOptions/transformMode", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"comp": cid.0, "layer": bl_lid.0, "path": "blenderOptions/transformTarget", "value": "HeroCube"})).unwrap();
+    let obj_base = render_comp(&s, cid, Tick::ZERO);
+    s.execute("prop.set", json!({"comp": cid.0, "layer": bl_lid.0, "path": "transform/position", "value": [310.0, 90.0, 0.0]})).unwrap();
+    let obj_moved = render_comp(&s, cid, Tick::ZERO);
+    let obj_diff = mean_abs_diff(&obj_base, &obj_moved);
+    eprintln!("BLENDER_TRANSFORM_OBJ_DIFF={obj_diff:.4} opq=({:.3},{:.3})", opaque_ratio(&obj_base), opaque_ratio(&obj_moved));
+    assert!(obj_diff > 0.005, "Transform Object mode must move target mesh (diff={obj_diff})");
+
+    // 4) Custom properties inspection + Timeline sync + driven geometry update.
+    let sync_res = s.execute("blender.syncCustomProps", json!({"comp": cid.0, "layer": bl_lid.0, "controlObject": "CtrlEmpty"})).unwrap();
+    assert_eq!(sync_res["object"].as_str(), Some("CtrlEmpty"));
+    assert!(sync_res["count"].as_u64().unwrap_or(0) >= 1, "expected Cube_Scale custom property");
+    let before_prop = render_comp(&s, cid, Tick::ZERO);
+    s.execute("prop.set", json!({"comp": cid.0, "layer": bl_lid.0, "path": "blenderCustomProps/Cube_Scale", "value": 2.1})).unwrap();
+    let after_prop = render_comp(&s, cid, Tick::ZERO);
+    let prop_diff = mean_abs_diff(&before_prop, &after_prop);
+    eprintln!("BLENDER_CUSTOM_PROP_DIFF={prop_diff:.4}");
+    assert!(prop_diff > 0.005, "updating synced custom property must update Blender render (diff={prop_diff})");
+
+    // 5) Automatic .blend mtime cache stamp invalidation.
+    let backend = s.footage.blender_backend().expect("native blender backend");
+    backend.register_watched_blends(&[(bl_lid.0, blend.to_string_lossy().into_owned())]);
+    let stamp0 = backend.cache_stamp();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let mut bytes = std::fs::read(&blend).unwrap();
+    bytes.push(0);
+    std::fs::write(&blend, bytes).unwrap();
+    let mut bumped = false;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if backend.cache_stamp() > stamp0 {
+            bumped = true;
+            break;
+        }
+    }
+    assert!(bumped, "modifying a watched .blend file must bump cache_stamp()");
+}

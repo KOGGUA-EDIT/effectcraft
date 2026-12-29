@@ -238,6 +238,70 @@ fn render_error_mark(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Pai
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
 }
 
+/// Active progress reported by an external effect helper for this effect instance: a compact
+/// status line (`message` + `done/total` percentage) and a progress bar right below the header.
+fn render_helper_progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Painter, g: &PropGroup, body: Rect, y: &mut f32) {
+    let instance = effectcraft_engine::effects::plugin::instance_key_for_uid(g.uid);
+    let Some(pr) = effectcraft_engine::effects::plugin::plugin_progress(instance) else { return };
+    let t = app.tokens;
+    let width = (body.width() - 20.0).max(60.0);
+    let x0 = body.min.x + 10.0;
+    let top = *y + 3.0;
+    let frac = pr.fraction();
+    let count_text = frac.map(|f| format!("{}/{} ({:.0}%)", pr.done.min(pr.total), pr.total, (f * 100.0).round()));
+    let msg = pr.message.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let left_text = msg.unwrap_or_else(|| crate::i18n::tr("Working..."));
+    let text_h = 14.0;
+    let bar_h = 5.0;
+    let gap = 3.0;
+    let total_h = text_h + gap + bar_h;
+    let strip = Rect::from_min_size(pos2(x0, top), vec2(width, total_h));
+    let right_w = if let Some(ct) = &count_text {
+        let g_right = bp.layout_no_wrap(ct.clone(), Tokens::ui(11.0), t.text_dim);
+        let rw = g_right.size().x;
+        bp.galley(pos2(strip.max.x - rw, top), g_right, t.text_dim);
+        rw + 8.0
+    } else {
+        0.0
+    };
+    let left_clip = Rect::from_min_max(pos2(strip.min.x, top), pos2((strip.max.x - right_w).max(strip.min.x), top + text_h));
+    bp.with_clip_rect(left_clip.intersect(bp.clip_rect())).text(
+        pos2(strip.min.x, top + text_h * 0.5),
+        Align2::LEFT_CENTER,
+        left_text,
+        Tokens::ui(11.0),
+        t.text_dim,
+    );
+    let bar = Rect::from_min_size(pos2(strip.min.x, top + text_h + gap), vec2(width, bar_h));
+    bp.rect_filled(bar, 2.5, t.field_bg);
+    bp.rect_stroke(bar, 2.5, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    if let Some(f) = frac {
+        let fill_w = bar.width() * f.clamp(0.0, 1.0);
+        if fill_w > 0.0 {
+            bp.rect_filled(Rect::from_min_size(bar.min, vec2(fill_w, bar.height())), 2.5, t.accent);
+        }
+        // Low-rate trailing refresh in case the latest update was throttled before a slow step.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    } else {
+        // Indeterminate (`total == 0`): gentle sliding indicator while the helper works.
+        let phase = (ui.input(|i| i.time) * 0.75).fract() as f32;
+        let seg_w = (bar.width() * 0.28).max(16.0).min(bar.width());
+        let travel = (bar.width() - seg_w).max(0.0);
+        let fill = Rect::from_min_size(pos2(bar.min.x + travel * phase, bar.min.y), vec2(seg_w, bar.height()));
+        bp.rect_filled(fill, 2.5, t.accent);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let a11y_label = match (msg, &count_text) {
+        (Some(m), Some(c)) => format!("{m} {c}"),
+        (Some(m), None) => m.to_string(),
+        (None, Some(c)) => c.clone(),
+        (None, None) => left_text.to_string(),
+    };
+    app.auto.add(&format!("effectControls.effect.{}.progress", g.uid), strip, &a11y_label);
+    crate::a11y::progress(&ui.interact(strip, egui::Id::unique(("ec-fx-progress", g.uid)), Sense::hover()), &a11y_label, frac.unwrap_or(0.0));
+    *y += total_h + 6.0;
+}
+
 /// Reserve the Edit button in a Dropdown Menu Control header and open a draft for its own
 /// Menu property. Other effects keep the usual space for Reset and the effect name.
 fn dropdown_edit_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &EditorCx, g: &PropGroup, r: Rect, tw: Rect, y: &mut f32) -> (Rect, Rect) {
@@ -503,6 +567,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.auto.add(&format!("effectControls.effect.{}.warning", g.uid), wr, &w);
             y += wr.height() + 6.0;
         }
+        render_helper_progress(app, ui, &bp, g, body, &mut y);
         if open {
             let eh = editor_height(effect, g, body.width());
             if eh > 0.0 {
@@ -518,7 +583,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
             }
             let scope = FxScope { effect: effect.as_str(), root: g, path: String::new() };
-            group_rows(app, ui, &bp, &layer, g, &ectx, body, &mut y, 0, &scope, &mut actions);
+            group_rows(app, ui, &bp, &layer, g, &ectx, body, &mut y, 0, Some((tw.center().x, r.max.y)), &scope, &mut actions);
             if effect == "ec.color.tint" {
                 let r = Rect::from_min_size(pos2(body.min.x + PARAM_NAME_X, y + 2.0), vec2(120.0, ROW));
                 let label = crate::i18n::tr("Swap Colors");

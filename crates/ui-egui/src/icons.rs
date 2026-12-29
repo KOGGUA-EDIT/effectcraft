@@ -59,6 +59,7 @@ pub enum Icon {
     MotionBlur,
     Adjustment,
     Cube,
+    Blender,
     Draft3D,
     Graph,
     Stopwatch,
@@ -475,6 +476,14 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.closed(&[(8.0, 2.0), (13.5, 5.0), (13.5, 11.0), (8.0, 14.0), (2.5, 11.0), (2.5, 5.0)]);
             pen.line(&[(2.5, 5.0), (8.0, 8.0), (13.5, 5.0)]);
             pen.line(&[(8.0, 8.0), (8.0, 14.0)]);
+        }
+        Blender => {
+            // Original geometric orbit/aperture glyph representing a live 3D bridge.
+            pen.circle(8.8, 8.8, 4.2);
+            pen.dot(8.8, 8.8, 1.8);
+            pen.line(&[(6.2, 5.6), (3.0, 3.0)]);
+            pen.line(&[(4.7, 8.3), (1.8, 8.3)]);
+            pen.line(&[(8.2, 4.7), (10.6, 2.2)]);
         }
         Draft3D => {
             pen.closed(&[(8.0, 2.0), (13.5, 5.0), (13.5, 11.0), (8.0, 14.0), (2.5, 11.0), (2.5, 5.0)]);

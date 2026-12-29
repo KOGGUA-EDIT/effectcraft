@@ -97,9 +97,10 @@ pub(crate) fn insert_layer_at(proj: &mut Project, st: &mut crate::EditorState, c
         crate::cmd::model3d::add_geometry_options(&mut proj.next_id, &mut layer);
     }
     let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+    let min_at = if layer.is_pinned_top() { 0 } else { comp.pinned_top_count() };
     let at = match at {
-        Some(i) => i.min(comp.layers.len()),
-        None => st.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0),
+        Some(i) => i.min(comp.layers.len()).max(min_at),
+        None => st.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0).max(min_at),
     };
     let id = layer.id;
     comp.layers.insert(at, layer);

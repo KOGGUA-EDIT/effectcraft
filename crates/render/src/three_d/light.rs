@@ -17,15 +17,22 @@ use crate::EvalCtx;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightState {
     pub kind: LightKind,
-    /// World position (point/spot; parallel lights use it only for the shadow source).
+    /// World position (point/spot/area; parallel lights use it only for the shadow source).
     pub pos: Vec3,
-    /// Unit direction the light travels (parallel/spot).
+    /// Unit direction the light travels (parallel/spot/area).
     pub dir: Vec3,
+    /// Unit down vector (world), preserving roll/twist for area lights.
+    pub down: Vec3,
     /// Linear colour × intensity (1.0 = 100%).
     pub color: [f32; 3],
     /// Spot cone half-angle (radians) and feather (0..1).
     pub cone_half: f64,
     pub feather: f64,
+    /// Area light shape (0 Rectangle, 1 Square, 2 Disk, 3 Ellipse), size (px), and spread (rad).
+    pub area_shape: u32,
+    pub area_size: f64,
+    pub area_size_y: f64,
+    pub area_spread_rad: f64,
     /// Falloff: 0 None, 1 Smooth, 2 Inverse Square Clamped.
     pub falloff: u32,
     pub radius: f64,
@@ -45,16 +52,21 @@ impl LightState {
         let intensity = ctx.f(layer, g, "intensity", 100.0) / 100.0;
         let c = ctx.color(layer, g, "color");
         let color = [(c[0] as f64 * intensity) as f32, (c[1] as f64 * intensity) as f32, (c[2] as f64 * intensity) as f32];
-        let (pos, fwd, _) = layer_frame(ctx, layer);
-        // Spot/parallel lights aim at their point of interest (auto-orient), then rotate.
+        let (pos, fwd, down) = layer_frame(ctx, layer);
+        // Spot/parallel/area lights aim at their point of interest (auto-orient), then rotate.
         let dir = fwd;
         Some(LightState {
             kind,
             pos,
             dir,
+            down,
             color,
             cone_half: (ctx.f(layer, g, "coneAngle", 90.0).clamp(0.0, 180.0) / 2.0).to_radians(),
             feather: ctx.f(layer, g, "coneFeather", 50.0).clamp(0.0, 100.0) / 100.0,
+            area_shape: ctx.e(layer, g, "shape").min(3),
+            area_size: ctx.f(layer, g, "size", 200.0).max(1.0),
+            area_size_y: ctx.f(layer, g, "sizeY", 200.0).max(1.0),
+            area_spread_rad: ctx.f(layer, g, "spread", 180.0).clamp(1.0, 180.0).to_radians(),
             falloff: ctx.e(layer, g, "falloff"),
             radius: ctx.f(layer, g, "radius", 500.0).max(0.0),
             falloff_distance: ctx.f(layer, g, "falloffDistance", 500.0).max(0.0),
@@ -123,7 +135,7 @@ pub fn lights_at(ctx: &EvalCtx) -> Vec<LightState> {
         .iter()
         .filter(|l| {
             l.is_light()
-                && l.switches.video
+                && ctx.comp.effective_video(l)
                 && l.is_active_at(ctx.time)
                 && l.source != (effectcraft_project::LayerSource::Light { kind: LightKind::Environment })
         })

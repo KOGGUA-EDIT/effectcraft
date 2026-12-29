@@ -1,13 +1,14 @@
 //! The wasmtime-backed (Cranelift compiled) [`EffectPlugin`] (WebAssembly ABI v1 and v2, plus
 //! optional multi-core row-band rendering via `ec_render_rows`; #3206).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use wasmtime::{Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, WasmParams, WasmResults};
+use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, WasmParams, WasmResults};
 
 use crate::{EffectPlugin, MIN_WASM_API_VERSION, PluginFrame, PluginManifest, PluginParams, WASM_API_VERSION};
-use effectcraft_effects::plugin::{OverlayOp, PluginHost, PluginImage, PluginParamKind, flatten_mask_paths, sanitize_overlay_ops};
+use effectcraft_effects::plugin::{OverlayOp, PluginCacheMode, PluginHost, PluginImage, PluginParamKind, flatten_mask_paths, sanitize_overlay_ops};
+use effectcraft_effects::plugin_cache;
 
 /// Instruction budget per frame: a fixed allowance plus some per pixel. Generous for per-pixel
 /// work, but a runaway loop stops instead of hanging the render.
@@ -51,9 +52,29 @@ enum Renderer {
     V2(Render2Fn),
 }
 
+/// Per-render host context visible to the sandboxed `"ec_cache"` imports.
+#[derive(Clone)]
+struct WasmCacheCtx {
+    manifest: Arc<PluginManifest>,
+    instance_key: u64,
+    time: f64,
+    width: u32,
+    height: u32,
+    scale: f64,
+    input_hash: Option<u128>,
+    flat: Arc<[f64]>,
+    texts: Arc<[String]>,
+}
+
+/// Store payload combining resource limits with the optional per-call cache context.
+struct WasmStoreData {
+    limits: StoreLimits,
+    cache_ctx: Option<WasmCacheCtx>,
+}
+
 /// One instantiated module (renders running on several threads each take their own).
 struct Inst {
-    store: Store<StoreLimits>,
+    store: Store<WasmStoreData>,
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
     render: Renderer,
@@ -64,7 +85,7 @@ struct Inst {
 
 /// An instance whose ABI version (and so its render export) is not selected yet.
 struct Pending {
-    store: Store<StoreLimits>,
+    store: Store<WasmStoreData>,
     instance: Instance,
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
@@ -134,15 +155,117 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn guest_mem(caller: &mut Caller<'_, WasmStoreData>) -> Option<Memory> {
+    caller.get_export("memory").and_then(wasmtime::Extern::into_memory)
+}
+
+fn read_guest_bytes(caller: &mut Caller<'_, WasmStoreData>, mem: &Memory, ptr: i32, len: i32, max_len: usize) -> Option<Vec<u8>> {
+    if len < 0 || (len as usize) > max_len {
+        return None;
+    }
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let mut out = vec![0u8; len as usize];
+    mem.read(caller, ptr as u32 as usize, &mut out).ok()?;
+    Some(out)
+}
+
+fn register_cache_imports(linker: &mut Linker<WasmStoreData>) -> Result<(), String> {
+    linker
+        .func_wrap(
+            "ec_cache",
+            "get",
+            |mut caller: Caller<'_, WasmStoreData>, pool_ptr: i32, pool_len: i32, key_ptr: i32, key_len: i32, out_ptr: i32, out_cap: i32| -> i32 {
+                let Some(mem) = guest_mem(&mut caller) else { return -1 };
+                let Some(pool_bytes) = read_guest_bytes(&mut caller, &mem, pool_ptr, pool_len, 128) else { return -1 };
+                let Ok(pool) = std::str::from_utf8(&pool_bytes) else { return -1 };
+                let Some(key) = read_guest_bytes(&mut caller, &mem, key_ptr, key_len, 4096) else { return -1 };
+                let Some((manifest, instance_key)) = caller.data().cache_ctx.as_ref().map(|c| (c.manifest.clone(), c.instance_key)) else {
+                    return -1;
+                };
+                let Some(data) = plugin_cache::get(&manifest, pool, instance_key, &key) else { return -1 };
+                let Ok(len_i32) = i32::try_from(data.len()) else { return -1 };
+                if out_cap >= len_i32 && mem.write(&mut caller, out_ptr as u32 as usize, &data).is_err() {
+                    return -1;
+                }
+                len_i32
+            },
+        )
+        .map_err(err)?;
+    linker
+        .func_wrap(
+            "ec_cache",
+            "put",
+            |mut caller: Caller<'_, WasmStoreData>,
+             pool_ptr: i32,
+             pool_len: i32,
+             key_ptr: i32,
+             key_len: i32,
+             data_ptr: i32,
+             data_len: i32,
+             cost_us: i64|
+             -> i32 {
+                let Some(mem) = guest_mem(&mut caller) else { return 0 };
+                let Some(pool_bytes) = read_guest_bytes(&mut caller, &mem, pool_ptr, pool_len, 128) else { return 0 };
+                let Ok(pool) = std::str::from_utf8(&pool_bytes) else { return 0 };
+                let Some(key) = read_guest_bytes(&mut caller, &mem, key_ptr, key_len, 4096) else { return 0 };
+                let Some(data) = read_guest_bytes(&mut caller, &mem, data_ptr, data_len, plugin_cache::MAX_ENTRY_BYTES) else { return 0 };
+                let Some((manifest, instance_key)) = caller.data().cache_ctx.as_ref().map(|c| (c.manifest.clone(), c.instance_key)) else {
+                    return 0;
+                };
+                let cost = u64::try_from(cost_us).unwrap_or(0);
+                i32::from(plugin_cache::put(&manifest, pool, instance_key, &key, data, cost))
+            },
+        )
+        .map_err(err)?;
+    linker
+        .func_wrap(
+            "ec_cache",
+            "derive_key",
+            |mut caller: Caller<'_, WasmStoreData>, pool_ptr: i32, pool_len: i32, extra_ptr: i32, extra_len: i32, out16_ptr: i32| -> i32 {
+                let Some(mem) = guest_mem(&mut caller) else { return -1 };
+                let Some(pool_bytes) = read_guest_bytes(&mut caller, &mem, pool_ptr, pool_len, 128) else { return -1 };
+                let Ok(pool_name) = std::str::from_utf8(&pool_bytes) else { return -1 };
+                let Some(extra) = read_guest_bytes(&mut caller, &mem, extra_ptr, extra_len, 64 * 1024) else { return -1 };
+                let key = {
+                    let Some(ctx) = caller.data().cache_ctx.as_ref() else { return -1 };
+                    let Some(spec) = ctx.manifest.cache.pool(pool_name) else { return -1 };
+                    let params = PluginParams { manifest: &ctx.manifest, flat: &ctx.flat, texts: &ctx.texts };
+                    plugin_cache::derive_pool_key(&ctx.manifest, spec, ctx.width, ctx.height, ctx.scale, ctx.input_hash, ctx.time, &params, &extra)
+                };
+                if mem.write(&mut caller, out16_ptr as u32 as usize, &key).is_err() {
+                    return -1;
+                }
+                16
+            },
+        )
+        .map_err(err)?;
+    linker
+        .func_wrap("ec_cache", "clear", |mut caller: Caller<'_, WasmStoreData>, pool_ptr: i32, pool_len: i32| -> i32 {
+            let Some(mem) = guest_mem(&mut caller) else { return 0 };
+            let Some(pool_bytes) = read_guest_bytes(&mut caller, &mem, pool_ptr, pool_len, 128) else { return 0 };
+            let Ok(pool) = std::str::from_utf8(&pool_bytes) else { return 0 };
+            let Some((manifest, instance_key)) = caller.data().cache_ctx.as_ref().map(|c| (c.manifest.clone(), c.instance_key)) else {
+                return 0;
+            };
+            plugin_cache::clear_pool(&manifest, pool, instance_key);
+            1
+        })
+        .map_err(err)?;
+    Ok(())
+}
+
 /// Instantiate `module` in a fresh, limited store and read its memory and allocator.
 fn begin(engine: &Engine, module: &Module) -> Result<Pending, String> {
     // One memory and a few small tables: a module declaring many of them would otherwise make
     // the host allocate and initialise each before an export or fuel check could refuse it.
     let limits = StoreLimitsBuilder::new().memory_size(MAX_MEMORY).memories(1).tables(4).table_elements(MAX_TABLE_ELEMENTS).instances(1).build();
-    let mut store = Store::new(engine, limits);
-    store.limiter(|l| l);
+    let mut store = Store::new(engine, WasmStoreData { limits, cache_ctx: None });
+    store.limiter(|d| &mut d.limits);
     store.set_fuel(FUEL_BASE).map_err(err)?;
-    let linker = Linker::<StoreLimits>::new(engine);
+    let mut linker = Linker::<WasmStoreData>::new(engine);
+    register_cache_imports(&mut linker)?;
     let instance = linker.instantiate(&mut store, module).map_err(|e| format!("instantiation failed: {e}"))?;
     let memory = instance.get_memory(&mut store, "memory").ok_or("the module exports no `memory`")?;
     let alloc = instance.get_typed_func::<i32, i32>(&mut store, "ec_alloc").map_err(|_| missing("ec_alloc"))?;
@@ -156,7 +279,7 @@ fn instantiate(engine: &Engine, module: &Module, abi: u32, want_overlay: bool) -
 
 /// A loaded WebAssembly effect plug-in.
 pub struct WasmPlugin {
-    manifest: PluginManifest,
+    manifest: Arc<PluginManifest>,
     source: String,
     /// The WebAssembly ABI the module implements (`ec_api_version`).
     abi: u32,
@@ -164,6 +287,8 @@ pub struct WasmPlugin {
     has_set_masks: bool,
     /// Whether the module exports `ec_render_rows` for parallel row-band rendering (#3206).
     has_render_rows: bool,
+    /// Whether the module imports any function from `"ec_cache"`.
+    has_cache_imports: bool,
     engine: &'static Engine,
     module: Module,
     /// Idle instances.
@@ -171,12 +296,17 @@ pub struct WasmPlugin {
 }
 
 impl WasmPlugin {
-    /// Load `bytes` and its manifest; errors on imports, a bad manifest or a missing export.
+    /// Load `bytes` and its manifest; errors on disallowed imports, a bad manifest or a missing export.
     pub fn new(bytes: &[u8], source: &str) -> Result<WasmPlugin, String> {
         let engine = shared_engine()?;
         let module = Module::new(engine, bytes).map_err(|e| format!("not a valid WebAssembly module: {e}"))?;
-        if let Some(i) = module.imports().next() {
-            return Err(format!("plug-ins can't import anything (the module imports `{}.{}`)", i.module(), i.name()));
+        let mut has_cache_imports = false;
+        for i in module.imports() {
+            let allowed = i.module() == "ec_cache" && matches!(i.name(), "get" | "put" | "derive_key" | "clear");
+            if !allowed {
+                return Err(format!("plug-ins can't import anything (the module imports `{}.{}`)", i.module(), i.name()));
+            }
+            has_cache_imports = true;
         }
         let mut pending = begin(engine, &module)?;
         let version = pending.func::<(), i32>("ec_api_version")?;
@@ -198,7 +328,36 @@ impl WasmPlugin {
         let inst = pending.finish(abi, manifest.overlay)?;
         let has_set_masks = inst.set_masks.is_some();
         let has_render_rows = inst.render_rows.is_some();
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, has_set_masks, has_render_rows, engine, module, pool: Mutex::new(vec![inst]) })
+        Ok(WasmPlugin {
+            manifest: Arc::new(manifest),
+            source: source.to_string(),
+            abi,
+            has_set_masks,
+            has_render_rows,
+            has_cache_imports,
+            engine,
+            module,
+            pool: Mutex::new(vec![inst]),
+        })
+    }
+
+    fn make_cache_ctx(&self, frame: &PluginFrame, params: &PluginParams, time: f64, instance_key: u64, input_pixels: &[[f32; 4]]) -> Option<WasmCacheCtx> {
+        if !self.has_cache_imports {
+            return None;
+        }
+        let need_input = self.manifest.cache.pools.iter().any(|p| p.depends_on_input);
+        let input_hash = need_input.then(|| plugin_cache::hash_pixels_128(input_pixels));
+        Some(WasmCacheCtx {
+            manifest: self.manifest.clone(),
+            instance_key,
+            time,
+            width: frame.width,
+            height: frame.height,
+            scale: frame.scale,
+            input_hash,
+            flat: Arc::from(params.flat),
+            texts: Arc::from(params.texts),
+        })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
@@ -217,16 +376,17 @@ impl WasmPlugin {
     }
 
     /// Parallel tiled row-band render for ABI 1 plug-ins exporting `ec_render_rows` (#3206).
-    fn render_rows_parallel(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, masks: &[f64]) -> Result<(), String> {
+    fn render_rows_parallel(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, masks: &[f64], instance_key: u64) -> Result<(), String> {
         let w = frame.width as usize;
         let h = frame.height;
         let threads = rayon::current_num_threads().max(1);
         let bands = threads.min((h / MIN_ROWS_PER_BAND).max(1) as usize);
         if bands <= 1 {
-            return self.render_v1_single(frame, params, time, masks);
+            return self.render_v1_single(frame, params, time, masks, instance_key);
         }
         let margin = self.manifest.margin.min(h);
         let src: Vec<[f32; 4]> = frame.pixels.to_vec();
+        let cache_ctx = self.make_cache_ctx(frame, params, time, instance_key, &src);
         let rows_per = h.div_ceil(bands as u32);
         let ranges: Vec<(u32, u32)> = (0..bands)
             .map(|b| {
@@ -286,6 +446,7 @@ impl WasmPlugin {
                 let px_ptr = (base + params_bytes) as i32;
                 let local_y0 = (out_y0 - band_start) as i32;
                 let local_y1 = (out_y1 - band_start) as i32;
+                inst.store.data_mut().cache_ctx = cache_ctx.clone();
                 let r = rows_fn
                     .call(&mut inst.store, (px_ptr, w as i32, band_h as i32, base as i32, params.flat.len() as i32, time, scale, local_y0, local_y1))
                     .map_err(|e| format!("ec_render_rows trapped: {e}"));
@@ -302,6 +463,7 @@ impl WasmPlugin {
                     Ok(code) => Err(format!("ec_render_rows returned error {code}")),
                     Err(e) => Err(e),
                 };
+                inst.store.data_mut().cache_ctx = None;
                 if out.is_ok() {
                     self.give_back(inst);
                 }
@@ -316,15 +478,15 @@ impl WasmPlugin {
     }
 
     /// ABI 1: parameters, then the pixels (and optional mask paths); `ec_render` (or parallel `ec_render_rows` when exported).
-    fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, masks: &[f64]) -> Result<(), String> {
+    fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, masks: &[f64], instance_key: u64) -> Result<(), String> {
         if self.has_render_rows && frame.height >= MIN_ROWS_PER_BAND * 2 {
-            return self.render_rows_parallel(frame, params, time, masks);
+            return self.render_rows_parallel(frame, params, time, masks, instance_key);
         }
-        self.render_v1_single(frame, params, time, masks)
+        self.render_v1_single(frame, params, time, masks, instance_key)
     }
 
     /// Single-instance ABI 1 render via `ec_render`.
-    fn render_v1_single(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, masks: &[f64]) -> Result<(), String> {
+    fn render_v1_single(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, masks: &[f64], instance_key: u64) -> Result<(), String> {
         let n = frame.pixels.len();
         let params_bytes = params.flat.len() * 8;
         let frame_bytes = n * 16;
@@ -335,6 +497,7 @@ impl WasmPlugin {
         if total > i32::MAX as usize {
             return Err("frame too large for a 32-bit plug-in".into());
         }
+        let cache_ctx = self.make_cache_ctx(frame, params, time, instance_key, frame.pixels);
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
         // Parameters, then pixels (little-endian, as WebAssembly memory is), then optional masks.
@@ -351,12 +514,16 @@ impl WasmPlugin {
             let masks_ptr = (base + params_bytes + frame_bytes) as i32;
             set_masks.call(&mut inst.store, (masks_ptr, masks_slice.len() as i32)).map_err(|e| format!("ec_set_masks trapped: {e}"))?;
         }
+        inst.store.data_mut().cache_ctx = cache_ctx;
         let px_ptr = (base + params_bytes) as i32;
         let r = match &inst.render {
             Renderer::V1(f) => f
                 .call(&mut inst.store, (px_ptr, frame.width as i32, frame.height as i32, base as i32, params.flat.len() as i32, time, frame.scale))
                 .map_err(|e| format!("ec_render trapped: {e}")),
-            Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
+            Renderer::V2(_) => {
+                inst.store.data_mut().cache_ctx = None;
+                return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into());
+            }
         };
         let r = match r {
             Ok(0) => {
@@ -367,6 +534,7 @@ impl WasmPlugin {
             Ok(code) => Err(format!("ec_render returned error {code}")),
             Err(e) => Err(e),
         };
+        inst.store.data_mut().cache_ctx = None;
         if r.is_ok() {
             self.give_back(inst);
         }
@@ -376,6 +544,7 @@ impl WasmPlugin {
     /// ABI 2: parameters, the current frame, then the previous and next frames; `ec_render2`.
     /// The neighbour buffers are always allocated (zeroed when absent), so a module can read
     /// both without a null check; `flags` says which hold real frames.
+    #[allow(clippy::too_many_arguments)]
     fn render_v2(
         &self,
         frame: &mut PluginFrame,
@@ -384,6 +553,7 @@ impl WasmPlugin {
         prev: Option<(f64, &PluginImage)>,
         next: Option<(f64, &PluginImage)>,
         masks: &[f64],
+        instance_key: u64,
     ) -> Result<(), String> {
         let n = frame.pixels.len();
         let params_bytes = params.flat.len() * 8;
@@ -395,6 +565,7 @@ impl WasmPlugin {
         if total > i32::MAX as usize {
             return Err("frame too large for a 32-bit plug-in".into());
         }
+        let cache_ctx = self.make_cache_ctx(frame, params, time, instance_key, frame.pixels);
         let prev_px = prev.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
         let next_px = next.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
         let prev = prev_px.as_ref().filter(|(_, px)| px.len() == n);
@@ -416,6 +587,7 @@ impl WasmPlugin {
             let masks_ptr = (base + params_bytes + frame_bytes * 3) as i32;
             set_masks.call(&mut inst.store, (masks_ptr, masks_slice.len() as i32)).map_err(|e| format!("ec_set_masks trapped: {e}"))?;
         }
+        inst.store.data_mut().cache_ctx = cache_ctx;
         let px_ptr = (base + params_bytes) as i32;
         let prev_ptr = (base + params_bytes + frame_bytes) as i32;
         let next_ptr = (base + params_bytes + frame_bytes * 2) as i32;
@@ -442,7 +614,10 @@ impl WasmPlugin {
                     ),
                 )
                 .map_err(|e| format!("ec_render2 trapped: {e}")),
-            Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
+            Renderer::V1(_) => {
+                inst.store.data_mut().cache_ctx = None;
+                return Err("the module implements WebAssembly ABI 2 but exports ec_render".into());
+            }
         };
         let r = match r {
             Ok(0) => {
@@ -454,6 +629,7 @@ impl WasmPlugin {
             Ok(code) => Err(format!("ec_render2 returned error {code}")),
             Err(e) => Err(e),
         };
+        inst.store.data_mut().cache_ctx = None;
         if r.is_ok() {
             self.give_back(inst);
         }
@@ -511,25 +687,47 @@ impl EffectPlugin for WasmPlugin {
     }
 
     fn reads_other_times(&self) -> bool {
-        self.abi >= 2
+        match self.manifest.cache.mode {
+            PluginCacheMode::Auto => self.abi >= 2,
+            PluginCacheMode::Stateless | PluginCacheMode::TimeDependent => false,
+            PluginCacheMode::Temporal | PluginCacheMode::Uncached => true,
+        }
+    }
+
+    fn reads_param_history(&self) -> bool {
+        match self.manifest.cache.mode {
+            PluginCacheMode::Auto => false,
+            PluginCacheMode::Stateless | PluginCacheMode::TimeDependent => self.manifest.cache.reads_param_history,
+            PluginCacheMode::Temporal | PluginCacheMode::Uncached => true,
+        }
+    }
+
+    fn temporal_radius(&self) -> Option<u32> {
+        match self.manifest.cache.mode {
+            PluginCacheMode::Auto => Some(if self.abi >= 2 { 1 } else { 0 }),
+            PluginCacheMode::Stateless | PluginCacheMode::TimeDependent => (!self.manifest.cache.reads_param_history).then_some(0),
+            PluginCacheMode::Temporal => (!self.manifest.cache.reads_param_history).then_some(self.manifest.cache.temporal_radius).flatten(),
+            PluginCacheMode::Uncached => None,
+        }
     }
 
     fn render(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
         let empty = [0.0f64];
-        if self.abi == 1 { self.render_v1(frame, params, time, &empty) } else { self.render_v2(frame, params, time, None, None, &empty) }
+        if self.abi == 1 { self.render_v1(frame, params, time, &empty, 0) } else { self.render_v2(frame, params, time, None, None, &empty, 0) }
     }
 
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), String> {
         let masks = if self.has_set_masks { flatten_mask_paths(&host.mask_paths()) } else { Vec::new() };
+        let instance_key = host.instance_key();
         if self.abi == 1 {
-            return self.render_v1(frame, params, time, &masks);
+            return self.render_v1(frame, params, time, &masks, instance_key);
         }
         let (prev_time, next_time) = neighbour_times(time, host.frame_rate());
         let prev = host.input_at(prev_time);
         let next = host.input_at(next_time);
         let prev = prev.as_ref().map(|img| (prev_time, img));
         let next = next.as_ref().map(|img| (next_time, img));
-        self.render_v2(frame, params, time, prev, next, &masks)
+        self.render_v2(frame, params, time, prev, next, &masks, instance_key)
     }
 
     fn overlay(&self, params: &PluginParams, time: f64, layer_size: [f64; 2]) -> Result<Vec<OverlayOp>, String> {

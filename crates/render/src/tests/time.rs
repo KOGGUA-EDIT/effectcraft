@@ -240,6 +240,7 @@ fn abi2_plugin_layers_key_on_layer_time() {
         description: String::new(),
         overlay: false,
         margin: 0,
+        cache: Default::default(),
         params: vec![],
     };
 
@@ -247,6 +248,146 @@ fn abi2_plugin_layers_key_on_layer_time() {
     assert_eq!(key(&plain, c1, 0.25), key(&plain, c1, 0.5), "a plain plug-in keeps the old key");
     let (reader, c2) = plugin_scene(Arc::new(NeighbourReader { m: manifest("org.test.render.time-key.reader") }));
     assert_ne!(key(&reader, c2, 0.25), key(&reader, c2, 0.5), "an ABI 2 plug-in keys on the layer time");
+}
+
+#[test]
+fn plugin_cache_modes_control_layer_key_and_time_dependence() {
+    use effectcraft_color::Label;
+    use effectcraft_effects::plugin::{EffectPlugin, PluginCacheConfig, PluginCacheMode, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_project::{Comp, ItemKind, Solid, build};
+
+    struct ModePlugin {
+        m: PluginManifest,
+    }
+    impl EffectPlugin for ModePlugin {
+        fn manifest(&self) -> &PluginManifest {
+            &self.m
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make_scene = |id: &str, mode: PluginCacheMode, radius: Option<u32>, k2: f64| {
+        if effectcraft_effects::plugin::plugin(id).is_none() {
+            let m = PluginManifest {
+                api: 2,
+                id: id.into(),
+                name: id.into(),
+                category: "Test Plug-ins".into(),
+                version: "1".into(),
+                author: String::new(),
+                description: String::new(),
+                overlay: false,
+                margin: 0,
+                cache: PluginCacheConfig { mode, temporal_radius: radius, reads_param_history: false, pools: vec![] },
+                params: vec![effectcraft_effects::plugin::PluginParam {
+                    id: "amount".into(),
+                    name: "Amount".into(),
+                    group: String::new(),
+                    kind: effectcraft_effects::plugin::PluginParamKind::Slider {
+                        default: 0.0,
+                        min: 0.0,
+                        max: 10.0,
+                        slider_min: None,
+                        slider_max: None,
+                        decimals: 2,
+                        integer: false,
+                    },
+                }],
+            };
+            register_plugin(Arc::new(ModePlugin { m })).unwrap();
+        }
+        let mut p = Project::default();
+        let comp = Comp::new(32, 32, FrameRate::FPS_30, Tick::from_seconds_f64(3.0));
+        let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 32, height: 32, pixel_aspect: 1.0 }));
+        let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (32, 32), None);
+        let spec = effectcraft_effects::find(id).unwrap();
+        let mut next = p.next_id;
+        let mut fx = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [32.0, 32.0]);
+        p.next_id = next;
+        fx.prop_mut("amount").unwrap().keys = vec![
+            Keyframe::new(Tick::from_seconds_f64(0.0), Value::Scalar(0.0)),
+            Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(1.0)),
+            Keyframe::new(Tick::from_seconds_f64(2.0), Value::Scalar(k2)),
+        ];
+        l.props.sub_mut("effects").unwrap().children.push(fx.into());
+        p.comp_mut(cid).unwrap().layers.push(l);
+        (p, cid)
+    };
+    let key = |p: &Project, cid: ItemId, t: f64| {
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(p, cid, comp, Tick::from_seconds_f64(t));
+        crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false)
+    };
+
+    // Stateless: segment 1 key stays identical when key 2 changes, and static times share a key.
+    let (s0, cs0) = make_scene("org.test.render.mode.stateless", PluginCacheMode::Stateless, None, 0.0);
+    let (s1, cs1) = make_scene("org.test.render.mode.stateless", PluginCacheMode::Stateless, None, 5.0);
+    assert_eq!(key(&s0, cs0, 0.5), key(&s1, cs1, 0.5));
+    assert_ne!(key(&s0, cs0, 1.5), key(&s1, cs1, 1.5));
+    assert!(!effectcraft_effects::is_time_dependent("org.test.render.mode.stateless"));
+    assert_eq!(effectcraft_project::plugin_temporal_radius("org.test.render.mode.stateless"), Some(0));
+
+    // TimeDependent: keys depend on layer time, but segment 1 stays reusable across edits to key 2.
+    let (t0, ct0) = make_scene("org.test.render.mode.timedep", PluginCacheMode::TimeDependent, None, 0.0);
+    let (t1, ct1) = make_scene("org.test.render.mode.timedep", PluginCacheMode::TimeDependent, None, 5.0);
+    assert_eq!(key(&t0, ct0, 0.5), key(&t1, ct1, 0.5));
+    assert_ne!(key(&t0, ct0, 0.25), key(&t0, ct0, 0.5));
+    assert!(effectcraft_effects::is_time_dependent("org.test.render.mode.timedep"));
+    assert_eq!(effectcraft_project::plugin_temporal_radius("org.test.render.mode.timedep"), Some(0));
+
+    // Temporal: reports bounded radius and keeps keyframe history.
+    let (m0, cm0) = make_scene("org.test.render.mode.temporal", PluginCacheMode::Temporal, Some(2), 0.0);
+    let (m1, cm1) = make_scene("org.test.render.mode.temporal", PluginCacheMode::Temporal, Some(2), 5.0);
+    assert_ne!(key(&m0, cm0, 0.5), key(&m1, cm1, 0.5));
+    assert_eq!(effectcraft_project::plugin_temporal_radius("org.test.render.mode.temporal"), Some(2));
+
+    // Uncached: layer_key returns None.
+    let (u0, cu0) = make_scene("org.test.render.mode.uncached", PluginCacheMode::Uncached, None, 0.0);
+    assert!(key(&u0, cu0, 0.5).is_none());
+}
+
+#[test]
+fn plugin_cache_holder_trims_under_accountant_budget() {
+    use effectcraft_effects::plugin::{PluginCacheConfig, PluginCacheMode, PluginCachePoolSpec, PluginManifest};
+    use effectcraft_effects::plugin_cache;
+
+    let m = PluginManifest {
+        api: 2,
+        id: "org.test.render.accountant-trim".into(),
+        name: "Trim".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        overlay: false,
+        margin: 0,
+        cache: PluginCacheConfig {
+            mode: PluginCacheMode::Stateless,
+            temporal_radius: None,
+            reads_param_history: false,
+            pools: vec![PluginCachePoolSpec {
+                name: "matte".into(),
+                persist: false,
+                max_mb: 0,
+                params: vec![],
+                depends_on_input: false,
+                depends_on_time: false,
+                per_instance: true,
+            }],
+        },
+        params: vec![],
+    };
+    let accountant = crate::memory::Accountant::new(64 * 1024);
+    crate::memory::register_plugin_cache_holder(&accountant);
+    plugin_cache::purge();
+    assert!(plugin_cache::put(&m, "matte", 1, b"a", vec![1; 40 * 1024], 100));
+    assert!(plugin_cache::put(&m, "matte", 1, b"b", vec![2; 40 * 1024], 100));
+    accountant.balance();
+    assert!(plugin_cache::bytes() <= 64 * 1024, "accountant trimmed plug-in pool bytes: {}", plugin_cache::bytes());
 }
 
 #[test]
@@ -301,4 +442,55 @@ fn timed_reads_of_a_model_layer_give_its_solo_render() {
     for read in [host.layer_masks_at(model, 1.0), host.layer_at(model, 1.0, false), host.layer_at(model, 1.0, true)] {
         assert_eq!(centre(read), solo);
     }
+}
+
+#[test]
+fn self_at_scans_94_frames_across_rates_and_guards_invalid_and_cancelled() {
+    use effectcraft_effects::EffectHost;
+    for rate in [FrameRate::FPS_23_976, FrameRate::FPS_29_97, FrameRate::FPS_30] {
+        let mut p = Project::default();
+        let comp = Comp::new(32, 32, rate, Tick::from_seconds_f64(120.0));
+        let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.5, 0.8], width: 32, height: 32, pixel_aspect: 1.0 }));
+        let l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (32, 32), None);
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+        let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+        let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+
+        let dt = 1.0 / rate.as_f64();
+        let mut t = 0.0;
+        for i in 0..94 {
+            assert!(host.self_at(t, 0).is_some(), "rate={rate:?} frame {i} t={t}");
+            t += dt;
+        }
+        // Large-index sub-40 ns drift (`-1` tick below frame boundary) snaps back cleanly.
+        let drifted = rate.tick_of(2500).seconds() - 1e-9;
+        assert!(host.self_at(drifted, 0).is_some(), "drifted time should succeed");
+        assert!(host.self_at(f64::NAN, 0).is_none());
+        assert!(host.self_at(f64::INFINITY, 0).is_none());
+    }
+
+    // Adjustment layer and cancelled footage return None cleanly and report `is_cancelled`.
+    let mut p = Project::default();
+    let comp = Comp::new(16, 16, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0; 3], width: 16, height: 16, pixel_aspect: 1.0 }));
+    let mut adj = build::layer(&mut p, &comp, "Adj", LayerSource::Solid { item: sid }, (16, 16), None);
+    adj.switches.adjustment = true;
+    let plain = build::layer(&mut p, &comp, "Plain", LayerSource::Solid { item: sid }, (16, 16), None);
+    p.comp_mut(cid).unwrap().layers = vec![adj, plain].into();
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let r_plain = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let h_adj = crate::FxHost { r: &r_plain, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+    assert!(h_adj.self_at(0.0, 0).is_none());
+
+    let cancelled =
+        crate::CancellableFootage { inner: &crate::NoFootage, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), pictured: None };
+    let r_cancel = crate::Renderer::new(&p, &cancelled, crate::RenderOpts::default());
+    let h_cancel = crate::FxHost { r: &r_cancel, ctx: &ctx, layer: &comp.layers[1], origin: [0.0; 2], index: 0, original: None, aux: &Default::default() };
+    assert!(h_cancel.is_cancelled());
+    assert!(h_cancel.self_at(0.0, 0).is_none());
 }

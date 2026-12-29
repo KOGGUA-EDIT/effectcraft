@@ -803,6 +803,7 @@ Layer
     Null Object | layer.newNull
     Shape Layer | layer.newShape
     Adjustment Layer | layer.newAdjustment
+    Group Folder | layer.newGroup
     Content-Aware Fill Layer... | layer.newContentAwareFill
     3D Primitive... | layer.newPrimitive
     Cube | layer.new3dPrimitive {"kind":"cube"}
@@ -1044,6 +1045,8 @@ Layer
     Reveal Material Source in Project | material.revealSource
     Reset Material | material.reset
     Duplicate and Assign Material | material.duplicateAssign
+  Group Layers | layer.group
+  Ungroup Layers | layer.ungroup
   Auto-trace... | layer.autoTrace
   Pre-compose... | layer.precompose
   Un-precompose | layer.unprecompose
