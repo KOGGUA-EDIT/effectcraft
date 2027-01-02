@@ -28,7 +28,7 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 | L2 | `effects` | The effect registry (306 effects) and their CPU implementations |
 | L2 | `svg` | SVG import (W3C SVG 1.1/2 static subset: shapes, paths, transforms, `use`, CSS, gradients) and rasterisation at any scale |
 | L2 | `pdf` | PDF, PDF-compatible Illustrator (`.ai`) and EPS (PostScript subset) vector footage into the `svg` render tree: paths, fills, strokes, shadings, tiling patterns, clipping, text (embedded TrueType / CFF / Type 1 / Type 3 fonts; the bundled `text` fonts for the standard 14), images, blend modes, soft masks, optional-content layers |
-| L2 | `model` | 3D models for Advanced 3D: glTF 2.0 (`.gltf`/`.glb`) and OBJ/MTL import (meshes, PBR metallic-roughness materials and textures, node hierarchy, skins, animations), parametric primitives, extruded/bevelled outline meshes and polygon triangulation |
+| L2 | `model` | 3D models for Advanced 3D: glTF 2.0 (`.gltf`/`.glb`) and OBJ/MTL import (meshes, PBR metallic-roughness materials and textures, node hierarchy, skins, animations), parametric primitives and extruded/bevelled outline meshes (craft-libs' `craft-mesh-ops`) |
 | L2 | `track` | Motion tracking: feature/search region point tracking (pyramid normalized cross-correlation, Lucas–Kanade sub-pixel refinement), confidence, homography/affine/similarity solves |
 | L3 | `render` | Evaluation and compositing: sources, masks, effects, transforms, 3D, motion blur, mattes, blending, layer cache, audio mixdown |
 | L3 | `media` | Footage decoding (FilmCraft's pure-Rust codecs), image sequences, Photoshop and SVG stills, frame cache |
@@ -79,7 +79,7 @@ Timecode is only a display.
 ## 3. Document model
 
 ```
-Project { settings, items, render_queue }
+Project { settings, items, render_queue, swatches }
 Item    { id, name, label, parent folder, kind: Folder | Comp | Footage | Solid }
 Comp    { size, pixel aspect, frame rate, duration, start timecode, background, work area,
           layers (index 0 = layer #1), markers, motion blur shutter, renderer }
@@ -185,7 +185,8 @@ active camera, with lights, shadows and depth of field (Classic 3D), or rasteris
 the Advanced 3D renderer (below).
 
 **Advanced 3D** (Composition Settings ▸ 3D Renderer ▸ Advanced 3D, `comp.renderer`;
-`crates/render/src/three_d/adv`, `crates/model`). A run of 3D layers becomes one scene of
+`crates/render/src/three_d/adv`, `crates/model`, which builds primitives and extrusions with
+craft-libs' `craft-mesh-ops`). A run of 3D layers becomes one scene of
 world-space triangles: 3D model layers (glTF 2.0 / OBJ footage, mapped from +Y-up model units
 into the layer by Geometry Options ▸ Model Scale; skins and animation clips played along layer
 time), primitive layers (Layer ▸ New ▸ Cube/Sphere/Plane/Torus/Cone/Cylinder, parametric in
@@ -641,6 +642,22 @@ other instances are drawn from a copy of the project with the overridden source 
 (`essential::with_overrides`). Templates are `.ectemplate`
 ZIPs: `manifest.json` (controls), `project.ecproj` (the comp and its dependencies), `media/…` and
 `poster.png`; importing offsets every id past the project's (`essential::offset_ids`).
+**Swatches** (`project::swatches`, `engine::cmd::swatches`): `Project::swatches` holds palettes (each
+with its themes, the first being its base), swatches (a name, a colour space, a colour and a colour per
+theme) and the theme each palette shows. A static colour `Property` links to a swatch with
+`Property::swatch`, a solid with `Item::swatch`; a colour with keyframes or an expression can't be linked. `swatches::sync` runs in `Session::edit` after every edit, before the
+Essential Properties are rebuilt and again after them (a control keeps its targets equal), and writes each linked swatch's colour (converted into the working
+space when the project is colour managed) into the linked value, so nothing at render time reads the
+swatch table: the render caches and the disk cache key already see the value. A value, keyframes
+or an expression written while the link stayed unlink it (a value counts as written even when it equals the swatch's new colour); a link to a swatch that is gone is dropped and the value keeps
+its colour. Swatch ids are local to a project: animation presets drop their links
+(`swatches::unlink_group`), and templates and Import Project remap them (`swatches::relink`). A
+paste drops links to swatches the project no longer has (`swatches::unlink_missing`), so in a
+project without swatches the sync does nothing.
+Palette, theme and swatch ids come from `Project::next_id`, so
+`essential::offset_ids` shifts them and `Project::fix_next_id` counts them. `swatches::absorb` merges
+another project's or a template's swatches by key, then by palette, name and colours, and
+`swatches::repair` brings a loaded file within the caps and in line with its swatches.
 **Responsive Design — Time**: a time-stretched precomp maps time piecewise so its protected
 marker regions play at 100 % (`eval::responsive_source_time`).
 

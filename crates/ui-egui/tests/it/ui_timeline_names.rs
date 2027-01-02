@@ -163,3 +163,27 @@ fn a_group_rename_field_stays_inside_its_row() {
     assert!(edit.min.y >= row.min.y, "group rename field top ({}) is above row top ({})", edit.min.y, row.min.y);
     assert!(edit.max.y <= row.max.y - 1.0, "group rename field bottom ({}) overlaps row divider ({})", edit.max.y, row.max.y);
 }
+
+/// An inline comment editor in the Timeline stays inside its row.
+#[test]
+fn a_comment_editor_stays_inside_its_row() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 4})).unwrap();
+    let bottom = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let top = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setComment", json!({"layers": [top], "comment": "note"})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    app.show_panel(PanelKind::Timeline);
+    app.ui.timeline.columns.insert("comment".into());
+    let mut h = Harness::builder().with_size(vec2(1280.0, 720.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    h.run_steps(3);
+    let top_row = rect(&h, &format!("timeline.layer.{top}.row")).unwrap();
+    let bottom_row = rect(&h, &format!("timeline.layer.{bottom}.row")).unwrap();
+    assert!(bottom_row.min.y >= top_row.max.y, "bottom row ({bottom_row:?}) sits below top row ({top_row:?})");
+    let comment = rect(&h, &format!("timeline.layer.{top}.comment")).expect("comment cell is drawn");
+    crate::support::click_n(&mut h, comment.center(), 2);
+    let edit = rect(&h, &format!("timeline.layer.{top}.commentEdit")).expect("double-clicking opened the comment editor");
+    assert!(edit.min.y >= top_row.min.y, "comment editor top ({}) is above row top ({})", edit.min.y, top_row.min.y);
+    assert!(edit.max.y <= top_row.max.y - 1.0, "comment editor bottom ({}) overlaps row divider / next row ({})", edit.max.y, top_row.max.y);
+    assert!(edit.max.y <= bottom_row.min.y, "comment editor bottom ({}) extends into the next row ({})", edit.max.y, bottom_row.min.y);
+}

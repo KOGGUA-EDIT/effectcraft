@@ -42,6 +42,22 @@ pub struct VertexRef {
     pub index: usize,
 }
 
+/// Resolve selected layers in stack order. For many lookups, index the first
+/// occurrence of each ID, matching Comp::layer even for duplicate IDs.
+pub(crate) fn layer_positions(comp: &crate::Comp, lookups: usize) -> impl Fn(LayerId) -> Option<usize> + '_ {
+    let positions = (lookups > 16 && comp.layers.len() > 16).then(|| {
+        let mut positions = std::collections::HashMap::with_capacity(comp.layers.len());
+        for (i, l) in comp.layers.iter().enumerate() {
+            positions.entry(l.id).or_insert(i);
+        }
+        positions
+    });
+    move |id| match &positions {
+        Some(map) => map.get(&id).copied(),
+        None => comp.layers.iter().position(|l| l.id == id),
+    }
+}
+
 /// One composition's selection. The active comp's copy lives in [`EditorState::selected_layers`]
 /// (and the property, key, and vertex lists); every other comp keeps its own here (#1001).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -267,6 +283,18 @@ impl EditorState {
             });
         }
         self.effect_clipboard_cleared_layer_references += cleared;
+    }
+
+    /// Drop the swatch links of copied effects whose swatch `should_clear` names, keeping their
+    /// colours. Swatch ids are local to a project, like layer ids (#3362).
+    pub(crate) fn clear_effect_clipboard_swatch_links(&mut self, mut should_clear: impl FnMut(effectcraft_project::swatches::SwatchId) -> bool) {
+        for group in &mut self.effect_clipboard {
+            group.walk_mut(&mut |prop| {
+                if prop.swatch.is_some_and(&mut should_clear) {
+                    prop.swatch = None;
+                }
+            });
+        }
     }
 }
 
