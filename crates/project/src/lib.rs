@@ -18,6 +18,7 @@ pub mod render_queue;
 pub mod render_templates;
 pub mod sequence;
 pub mod styles;
+pub mod swatches;
 pub mod tracking;
 
 use std::collections::BTreeMap;
@@ -41,7 +42,7 @@ mod layers;
 mod reach;
 mod settings;
 
-pub use comp::{Comp, Guide, Renderer, Resolution};
+pub use comp::{Comp, CompIds, Guide, Renderer, Resolution, assign_comp_ids};
 pub use footage::{
     AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, PCRAFT_MAX_INPUT, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin,
 };
@@ -73,10 +74,17 @@ pub struct Project {
     /// Render Queue preferences (Notify, storage overflow folders).
     #[serde(default, skip_serializing_if = "render_queue::RenderQueuePrefs::is_default")]
     pub render_prefs: render_queue::RenderQueuePrefs,
+    /// Project palettes and swatches, the theme each palette shows and linked solids ([`swatches`]).
+    #[serde(default, skip_serializing_if = "swatches::Swatches::is_empty")]
+    pub swatches: swatches::Swatches,
     /// The identities of the template instances in this state ([`essential::InstanceIds`]). Not
     /// saved: a project that is opened starts with new ones.
     #[serde(skip)]
     pub instance_ids: essential::InstanceIds,
+    /// The identities of the compositions in this state ([`CompIds`]). Not saved: a project that
+    /// is opened starts with new ones.
+    #[serde(skip)]
+    pub comp_ids: CompIds,
 }
 
 #[cfg(test)]

@@ -78,6 +78,44 @@ fn solid_layer(h: &Harness<'_, EffectcraftApp>) -> u64 {
     h.state().session.active_comp().unwrap().layers[0].id.0
 }
 
+/// Solid Settings uses the app's compact theme. Its last radio row must fit inside
+/// the picker: clipping there used to hide the lower half of Blue beneath the hex row.
+#[test]
+fn solid_settings_blue_channel_is_visible_and_editable_to_its_lower_edge() {
+    use egui::accesskit::Role;
+    let mut h = harness(|_| {});
+    open(&mut h, "layer.newSolid", json!({}));
+    click(&mut h, "dialog.solid.color");
+    let blue = h.get_all_by_role_and_label(Role::SpinButton, "B:").nth(1).unwrap().rect();
+    let hex = h.get_by_role_and_label(Role::TextInput, "#").rect();
+    assert!(blue.bottom() < hex.top(), "{blue:?} overlaps {hex:?}");
+    let pos = pos2(blue.center().x, blue.bottom() - 2.);
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND });
+    }
+    h.step();
+    h.event(Event::Text("256/2".into()));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(2);
+    // Enter also confirms Solid Settings. Check the actual created layer.
+    assert_eq!(h.state().dialog, None);
+    let session = &h.state().session;
+    let layer = &session.active_comp().unwrap().layers[0];
+    let effectcraft_engine::project::LayerSource::Solid { item } = layer.source else { panic!("not a solid") };
+    let ItemKind::Solid(solid) = &session.project.item(item).unwrap().kind else { panic!("not a solid item") };
+    assert!((solid.color[2] - 128. / 255.).abs() < 1e-4, "expected half blue: {:?}", solid.color);
+}
+
 #[test]
 fn solid_settings_previews_live_and_cancel_and_escape_take_it_back() {
     let mut h = harness(solid_setup);
@@ -210,6 +248,51 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
     }
     h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(3);
+}
+
+#[test]
+fn solid_title_follows_each_drag_sample() {
+    check_title_drag(None);
+    check_title_drag(Some(Event::PointerMoved(egui::pos2(20.0, 80.0))));
+    check_title_drag(Some(Event::PointerGone));
+}
+
+fn check_title_drag(after_release: Option<Event>) {
+    let mut h = harness(solid_setup);
+    let layer = solid_layer(&h);
+    open(&mut h, "layer.settings", json!({"layer": layer}));
+    let title = h.get_by_label("Solid Settings").rect().center();
+    h.event(Event::PointerMoved(title + egui::vec2(40.0, 0.0)));
+    h.step();
+    // Motion before the press must not move the dialog.
+    let mut pointer = title + egui::vec2(-8.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(title));
+    h.input_mut().events.push(Event::PointerButton { pos: title, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.input_mut().events.push(Event::PointerMoved(pointer));
+    h.step();
+    assert!(h.get_by_label("Solid Settings").rect().center().distance(title) < 2.0);
+    h.step();
+    assert!(h.get_by_label("Solid Settings").rect().center().distance(pointer) < 2.0);
+    for step in [1, 2, 3, 4, 5, 6, 5, 4, 3] {
+        pointer = title + egui::vec2(-32.0, -16.0) * step as f32;
+        h.event(Event::PointerMoved(pointer));
+        h.step();
+        let drawn = h.get_by_label("Solid Settings").rect().center();
+        assert!(drawn.distance(pointer) < 2.0, "title {drawn:?} lagged behind pointer {pointer:?}");
+    }
+    pointer += egui::vec2(-12.0, -8.0);
+    // Queue the whole batch in the same frame. Harness::event would split them across frames.
+    h.input_mut().events.push(Event::PointerMoved(pointer));
+    h.input_mut().events.push(Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    if let Some(event) = after_release {
+        h.input_mut().events.push(event);
+    }
+    h.step();
+    let at_release = h.get_by_label("Solid Settings").rect().center();
+    assert!(at_release.distance(pointer) < 2.0, "title {at_release:?} missed the release at {pointer:?}");
+    h.run_steps(2);
+    let released = h.get_by_label("Solid Settings").rect().center();
+    assert!(released.distance(pointer) < 2.0, "title moved to {released:?} after release at {pointer:?}");
 }
 
 /// A previewing dialog opens at the lower right, but it can be dragged by its title to wherever

@@ -43,13 +43,13 @@ impl Session {
     /// The shared body of [`Session::edit`] and [`Session::edit_text_doc`].
     ///
     /// Runs `f` on a clone of the project and editor state, then synchronizes derived data (global
-    /// light and Essential Graphics), queues invalidated Warp Stabilizer/camera-tracker work and
-    /// Roto Brush instances needing re-propagation in the `*_pending` lists. If the clone has the same
-    /// content the project and history are left as they were (only editor-state changes from `f`
-    /// are kept) and no revision is bumped; otherwise the previous project is recorded as an
-    /// undo step under `label`, unless it merges with the current merge key (then the redo branch
-    /// is dropped and no step is added, but the current state gets a new id). An `Err` from `f`
-    /// propagates with the session unchanged.
+    /// light, swatch-linked colours and Essential Graphics), queues invalidated Warp
+    /// Stabilizer/camera-tracker work and Roto Brush instances needing re-propagation in the
+    /// `*_pending` lists. If the clone has the same content the project and history are left as
+    /// they were (only editor-state changes from `f` are kept) and no revision is bumped;
+    /// otherwise the previous project is recorded as an undo step under `label`, unless it merges
+    /// with the current merge key (then the redo branch is dropped and no step is added, but the
+    /// current state gets a new id). An `Err` from `f` propagates with the session unchanged.
     fn edit_inner(&mut self, label: &str, merge: Option<&str>, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
@@ -60,10 +60,21 @@ impl Session {
         f(&mut p, &mut st)?;
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
+        // Colours linked to swatches take their swatch's colour; a value written while linked
+        // unlinks (#3362). Before the Essential Properties below, which copy their source's value,
+        // and again after them (only in the comps they changed): a control whose targets they keep
+        // equal has written the others. An edit with no swatches before or after does nothing here.
+        let swatched = effectcraft_project::swatches::sync_edit(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
         effectcraft_project::essential::sync_project(&before, &mut p);
+        if let Some(swatched) = swatched {
+            swatched.resync(&mut p);
+        }
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        // A comp this edit made is a new comp, also when undo rewound the ids and it got the id of
+        // a comp that is gone.
+        effectcraft_project::assign_comp_ids(Some(&before), &mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -99,6 +110,10 @@ impl Session {
             self.history.renew_current();
         }
         self.history.merge_key = merge.map(str::to_string);
+        // A new comp starts at the default 3D views; the views of the comp that had its id are
+        // set aside for when the history brings that comp back.
+        st.bind_views3d(&p);
+        st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
         self.bump();
@@ -307,6 +322,20 @@ impl Session {
         self.roto_pending.clear();
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
+        // A saved project can contain a live render snapshot. Its worker and
+        // staged files don't belong to the new session. Preserve completed outputs.
+        for item in &mut p.render_queue {
+            use effectcraft_project::render_queue::{OutputState, RenderStatus};
+            if item.status == RenderStatus::Rendering {
+                let reason = "Render interrupted. Queue the item again to restart.".to_owned();
+                item.status = RenderStatus::Failed(reason.clone());
+                for output in &mut item.last_outputs {
+                    if matches!(output.state, OutputState::Rendering | OutputState::Paused) {
+                        output.state = OutputState::Failed(reason.clone());
+                    }
+                }
+            }
+        }
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
@@ -314,6 +343,7 @@ impl Session {
         // none outlives the replacement.
         p.instance_ids = Default::default();
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        effectcraft_project::assign_comp_ids(None, &mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -357,17 +387,23 @@ impl Session {
             let existing = layer_ids.get_or_insert_with(|| project.comps().flat_map(|(_, comp)| comp.layers.iter().map(|l| l.id.0)).collect::<HashSet<_>>());
             !existing.contains(&id)
         });
+        // Swatch ids are as local: a copied colour keeps its value and stays linked only to a
+        // swatch the reloaded project still has (#3362).
+        self.state.clear_effect_clipboard_swatch_links(|id| !same_project_reload || project.swatches.get(id).is_none());
         self.state = EditorState {
             view_layout: 1,
             effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),
             effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
             ..Default::default()
         };
+        self.state.bind_views3d(&self.project);
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
         self.project_stamp = None;
         self.project_stamp_unverified = false;
+        // (file.open records the file it read, as with the stamp)
+        self.project_document = None;
         self.bump();
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it

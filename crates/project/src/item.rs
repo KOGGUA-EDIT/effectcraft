@@ -18,7 +18,7 @@ pub(crate) fn name_stem(base: &str) -> &str {
     }
 }
 
-pub(crate) fn numbered_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn numbered_name(base: &str, mut taken: impl FnMut(&str) -> bool) -> String {
     let stem = name_stem(base);
     (2u64..).map(|k| format!("{stem} {k}")).find(|n| !taken(n)).unwrap_or_default()
 }
@@ -58,6 +58,9 @@ pub struct Item {
     /// The item's proxy (footage and compositions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Box<Proxy>>,
+    /// The project swatch a solid is linked to ([`crate::swatches`]): its colour is the swatch's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<crate::swatches::SwatchId>,
 }
 
 impl Item {
@@ -124,7 +127,9 @@ impl Default for Project {
             render_queue: Vec::new(),
             render_templates: Default::default(),
             render_prefs: Default::default(),
+            swatches: Default::default(),
             instance_ids: Default::default(),
+            comp_ids: Default::default(),
         }
     }
 }
@@ -251,7 +256,7 @@ impl Project {
     pub fn add_item(&mut self, name: &str, label: Label, parent: Option<ItemId>, mut kind: ItemKind) -> ItemId {
         limits::repair_kind(name, &mut kind, &mut vec![]);
         let id = ItemId(self.alloc());
-        self.items.insert(id, Item { id, name: name.into(), label, comment: String::new(), parent, kind, proxy: None });
+        self.items.insert(id, Item { id, name: name.into(), label, comment: String::new(), parent, kind, proxy: None, swatch: None });
         id
     }
     /// Children of a folder (None = root), folders first then by name.
@@ -270,7 +275,23 @@ impl Project {
     /// `numbered_name` gives it (`Comp 1` → `Comp 2`, `Name` → `Name 2`, then `Name 3`,
     /// `v-b1.mp4` → `v-b1.mp4 2`). Items for which `ignore` holds don't count.
     pub fn numbered_item_name(&self, base: &str, ignore: impl Fn(&Item) -> bool) -> String {
-        numbered_name(base, |n| self.items.values().any(|i| i.name == n && !ignore(i)))
+        // Try the common first candidate without allocating an index. On collisions, group
+        // exact matches in item order so ignore still sees only the same items in the same order.
+        let mut by_name: Option<std::collections::HashMap<&str, Vec<&Item>>> = None;
+        numbered_name(base, |n| {
+            if let Some(index) = &by_name {
+                return index.get(n).is_some_and(|items| items.iter().any(|item| !ignore(item)));
+            }
+            if !self.items.values().any(|i| i.name == n && !ignore(i)) {
+                return false;
+            }
+            let mut index = std::collections::HashMap::new();
+            for item in self.items.values() {
+                index.entry(item.name.as_str()).or_insert_with(Vec::new).push(item);
+            }
+            by_name = Some(index);
+            true
+        })
     }
     /// `base` when no project item has that name, else the next free numbered name as
     /// [`Project::numbered_item_name`] gives it. Items for which `ignore` holds don't count.
@@ -347,6 +368,12 @@ impl Project {
                 }
             }
         }
+        // Palettes, themes and swatches take their ids from the same counter.
+        let s = &self.swatches;
+        let swatch_ids = s.palettes.iter().flat_map(|p| std::iter::once(p.id).chain(p.themes.iter().map(|t| t.id))).chain(s.list.iter().map(|x| x.id));
+        for id in swatch_ids {
+            m = m.max(id.saturating_add(1));
+        }
         self.next_id = m;
     }
     /// Whether `other` holds the same content. An allocated id counts (an edit may hand it out
@@ -358,7 +385,13 @@ impl Project {
                 (ItemKind::Comp(x), ItemKind::Comp(y)) => Arc::ptr_eq(x, y) || x == y,
                 (x, y) => x == y,
             };
-            kind && a.id == b.id && a.name == b.name && a.label == b.label && a.comment == b.comment && a.parent == b.parent && a.proxy == b.proxy
+            kind && a.id == b.id
+                && a.name == b.name
+                && a.label == b.label
+                && a.comment == b.comment
+                && a.parent == b.parent
+                && a.proxy == b.proxy
+                && a.swatch == b.swatch
         };
         self.schema == other.schema
             && self.next_id == other.next_id
@@ -368,6 +401,7 @@ impl Project {
             && self.render_queue == other.render_queue
             && self.render_templates == other.render_templates
             && self.render_prefs == other.render_prefs
+            && self.swatches == other.swatches
     }
     /// The project file's text: the project with the version that wrote it (`savedBy`), checked
     /// to read back, so a save never writes a file that can't be opened. Values JSON can't hold
@@ -464,6 +498,7 @@ impl Project {
                 item.parent = None;
             }
         }
+        crate::swatches::repair(&mut p, &mut notes);
         Ok((p, notes))
     }
 }
@@ -516,6 +551,7 @@ mod availability_tests {
             parent: None,
             kind: ItemKind::Footage(footage.clone()),
             proxy: None,
+            swatch: None,
         };
         assert!(!item.has_missing_footage());
         item.proxy = Some(Box::new(Proxy { footage: crate::Footage { path: "/proxy.png".into(), missing: true, ..footage.clone() }, enabled: false }));

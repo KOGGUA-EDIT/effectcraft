@@ -541,8 +541,23 @@ fn set_view_camera(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(z) = f_p(p, "zoom") {
         c.zoom = z.max(1e-3);
     }
+    // A coordinate or zoom past the limits of a view camera is brought to them, as when a saved
+    // project opens, so the camera shown is the one a reopened project has.
+    let c = c.limited().ok_or_else(|| bad("view.set3DViewCamera", "the camera needs finite numbers"))?;
     vs.cams.insert(v, c);
     Ok(json!({"view": v.id()}))
+}
+
+/// Lock or unlock a 3D view (`view`, default the current one) of a comp: `value`, or the other
+/// state without it. A lock is checked by the viewer's camera tools only, so commands such as
+/// `camera.orbit` and View ▸ Reset 3D View still move a locked view.
+fn lock_view(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    let v = if str_p(p, "view").is_some() { view_p(p, "view.lock")? } else { views(s, cid).current };
+    let vs = views(s, cid);
+    let on = b_p(p, "value").unwrap_or(!vs.is_locked(v));
+    vs.set_locked(v, on);
+    Ok(json!({"view": v.id(), "locked": on}))
 }
 
 /// Returns the active comp's 3D view state, with the comp size, for the 3D view commands.
@@ -581,6 +596,7 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "view": vs.current.id(),
         "label": vs.pane_label(comp, vs.active()),
+        "locked": vs.is_locked(vs.current),
         "activePosition": vs.active(),
         "positions": (0..4).map(|i| vs.view_at(i).id()).collect::<Vec<_>>(),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
@@ -737,7 +753,8 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
         let mut r = Rig::from_view(&vc);
         let pivot = tool_pivot(s, cid, p, mode, &vc.state(), r.poi, t);
         apply(&mut r, false, pivot, mode);
-        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), zoom: r.zoom, ..vc };
+        // Brought to the limits of a view camera, as when a saved project opens.
+        let nc = ViewCam { eye: camera::arr(r.eye), poi: camera::arr(r.poi), zoom: r.zoom, ..vc }.limited().unwrap_or(vc);
         views(s, cid).cams.insert(cur, nc);
         return Ok(json!({"view": cur.id(), "eye": nc.eye, "poi": nc.poi, "zoom": nc.zoom, "pivot": pivot_json(pivot)}));
     }
@@ -937,6 +954,10 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
             vc.eye = camera::arr(c - fwd * (vc.zoom * r * 2.2 / fit));
         }
         vc.poi = camera::arr(c);
+        // A scale or coordinate past the limits of a view camera (a tiny layer on a large comp)
+        // is brought to them, as when a saved project opens; a camera that can't be (a layer
+        // position that isn't finite) is not set.
+        let vc = vc.limited().ok_or_else(|| bad(cmd, "the layers' bounds are not finite"))?;
         vs.cams.insert(cur, vc);
         return Ok(json!({"view": cur.id(), "eye": vc.eye, "poi": vc.poi, "zoom": vc.zoom}));
     }
@@ -1098,6 +1119,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("camera.fromView", "Create Camera from 3D View", ["Layer", "Camera"], None, "{comp?}", has_comp, camera_from_view),
         cmd!("view.reset3DView", "Reset 3D View", ["View"], None, "{comp?}", has_comp, reset_view),
         cmd!("view.set3DViewCamera", "Set 3D View Camera", [], None, "{view, eye? [x,y,z], poi? [x,y,z], zoom?}", has_comp, set_view_camera),
+        cmd!(
+            "view.lock",
+            "Lock 3D View",
+            [],
+            None,
+            "{view?: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3 (default: the current view), value?: bool (toggles without it), comp?} → {view, locked}; the viewer's camera tools leave a locked view alone, commands still move it",
+            has_comp,
+            lock_view
+        ),
         cmd!(
             "camera.orbit",
             "Orbit Camera",
