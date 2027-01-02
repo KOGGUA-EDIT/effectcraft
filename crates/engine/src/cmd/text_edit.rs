@@ -958,13 +958,14 @@ pub fn font_features(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The installed font families (bundled and system), with their styles, where each comes from
 /// and its name in the font's own language. `query` keeps the families whose English or native
-/// name contains it (case-insensitive); `rescan` first looks for fonts installed since the app
-/// started.
-pub fn fonts(_s: &mut Session, p: &Value) -> Result<Value> {
+/// name contains it (case-insensitive); `favorites` keeps only starred families; `rescan` first
+/// looks for fonts installed since the app started.
+pub fn fonts(s: &mut Session, p: &Value) -> Result<Value> {
     use effectcraft_text::fonts;
     let added = if p.get("rescan").and_then(Value::as_bool).unwrap_or(false) { fonts::rescan_system() } else { 0 };
     let query = p.get("query").and_then(Value::as_str).map(str::to_lowercase).unwrap_or_default();
     let only_variable = p.get("variable").and_then(Value::as_bool).unwrap_or(false);
+    let only_favorites = p.get("favorites").and_then(Value::as_bool).unwrap_or(false);
     let native = fonts::native_families();
     let variable = fonts::variable_families();
     let mut origin: std::collections::BTreeMap<String, &'static str> = Default::default();
@@ -975,8 +976,15 @@ pub fn fonts(_s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .filter(|(f, _)| query.is_empty() || f.to_lowercase().contains(&query) || native.get(f).is_some_and(|n| n.to_lowercase().contains(&query)))
         .filter(|(f, _)| !only_variable || variable.contains(f))
+        .filter(|(f, _)| !only_favorites || s.prefs.is_font_favorite(f))
         .map(|(f, styles)| {
-            let mut v = json!({"family": f, "styles": styles, "origin": origin.get(&f).copied().unwrap_or("system"), "variable": variable.contains(&f)});
+            let mut v = json!({
+                "family": f,
+                "styles": styles,
+                "origin": origin.get(&f).copied().unwrap_or("system"),
+                "variable": variable.contains(&f),
+                "favorite": s.prefs.is_font_favorite(&f),
+            });
             if let Some(n) = native.get(&f) {
                 v["nativeName"] = json!(n);
             }
@@ -984,6 +992,23 @@ pub fn fonts(_s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     Ok(json!({"count": list.len(), "families": list, "added": added}))
+}
+
+/// Star or un-star a font family in the user preferences (`favorite` sets it explicitly, else
+/// toggles it). Persists preferences immediately.
+pub fn favorite_font(s: &mut Session, p: &Value) -> Result<Value> {
+    let family = p
+        .get("family")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .ok_or_else(|| bad("text.favoriteFont", "expected non-empty font family"))?;
+    let fav = match p.get("favorite").and_then(Value::as_bool) {
+        Some(v) => s.prefs.set_font_favorite(family, v),
+        None => s.prefs.toggle_font_favorite(family),
+    };
+    s.save_prefs();
+    Ok(json!({"family": family, "favorite": fav, "favorites": s.prefs.font_favorites}))
 }
 
 fn editing(s: &Session) -> std::result::Result<(), String> {
@@ -1018,9 +1043,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Fonts",
             [],
             None,
-            "{query?, variable?, rescan?} → {count, families: [{family, styles, origin: bundled|system|user, variable, nativeName?}], added} (variable: only variable fonts; rescan picks up fonts installed since launch)",
+            "{query?, variable?, favorites?, rescan?} → {count, families: [{family, styles, origin: bundled|system|user, variable, favorite, nativeName?}], added} (variable: only variable fonts; favorites: only starred fonts; rescan picks up fonts installed since launch)",
             always,
             fonts
+        ),
+        cmd!(
+            "text.favoriteFont",
+            "Favorite Font",
+            [],
+            None,
+            "{family, favorite?} → {family, favorite, favorites} (stars or un-stars a font family in preferences; omits favorite to toggle)",
+            always,
+            favorite_font
         ),
         cmd!(
             "text.setSelection",

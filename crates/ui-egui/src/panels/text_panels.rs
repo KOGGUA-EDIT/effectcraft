@@ -806,10 +806,12 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
     });
     let preview = app.session.prefs.type_.font_preview;
     let t = app.tokens;
-    // The Variable Fonts filter (After Effects 26.3) stays as set while the app runs, like the
+    // The Variable Fonts and Favorites filters stay as set while the app runs, like the
     // menu's other settings; the search query resets on every open.
     let variable_id = id.with("variable-only");
     let mut only_variable = ui.data(|d| d.get_temp::<bool>(variable_id)).unwrap_or(false);
+    let favorites_id = id.with("favorites-only");
+    let mut only_favorites = ui.data(|d| d.get_temp::<bool>(favorites_id)).unwrap_or(false);
     // The font field itself becomes editable. The popup contains only results.
     let arrow = Rect::from_min_max(pos2(rect.max.x - 22.0, rect.min.y), rect.max);
     let edit_rect = Rect::from_min_max(rect.min, pos2(arrow.min.x, rect.max.y));
@@ -838,10 +840,12 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
     let app_ref = &mut *app;
     let header = |ui: &mut egui::Ui| {
         ui.set_width(rect.width().max(180.0));
-        // Filter row: a checkbox that keeps only the variable fonts.
+        // Filter rows: variable fonts and starred favorites.
         let filter_h = 22.0;
         let row = ui.add_sized([ui.available_width(), filter_h], widgets::DragCheckbox::new(&mut only_variable, tr("Variable fonts only")));
         app_ref.auto.add(&format!("{auto}.variable"), row.rect, "Variable fonts only");
+        let fav_row = ui.add_sized([ui.available_width(), filter_h], widgets::DragCheckbox::new(&mut only_favorites, tr("Favorites only")));
+        app_ref.auto.add(&format!("{auto}.favorites"), fav_row.rect, "Favorites only");
         // #1089: fonts installed after launch appear without restarting. The button is its own
         // row: the popup is only 180 px wide, so a control pinned to the filter row covers
         // "Variable fonts only". The scan itself runs off the UI thread (`poll_font_rescan`).
@@ -851,23 +855,31 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             app_ref.ui.status = format!("{}…", tr("Rescan Fonts"));
         }
         app_ref.auto.add(&format!("{auto}.rescan"), resc, "Rescan Fonts");
-        let toggled = row.changed();
-        if toggled {
+        let toggled_var = row.changed();
+        if toggled_var {
             ui.data_mut(|d| d.insert_temp(variable_id, only_variable));
         }
+        let toggled_fav = fav_row.changed();
+        if toggled_fav {
+            ui.data_mut(|d| d.insert_temp(favorites_id, only_favorites));
+        }
+        let toggled = toggled_var || toggled_fav;
         // The native checkbox can take focus on release after changing on press.
         // Typing goes on into the search field after either event.
-        if toggled || row.clicked() {
+        if toggled || row.clicked() || fav_row.clicked() {
             ui.memory_mut(|m| m.request_focus(search_id));
         }
         let query = state.query.trim().to_lowercase();
+        let dedup = !query.is_empty() || only_favorites;
         let mut seen = std::collections::HashSet::new();
         let filtered: Vec<_> = rows
             .iter()
             .filter(|r| {
                 !r.family.is_empty()
                     && (!only_variable || r.variable)
-                    && (query.is_empty() || ((r.family.to_lowercase().contains(&query) || r.display.to_lowercase().contains(&query)) && seen.insert(&r.family)))
+                    && (!only_favorites || r.favorite)
+                    && (query.is_empty() || r.family.to_lowercase().contains(&query) || r.display.to_lowercase().contains(&query))
+                    && (!dedup || seen.insert(&r.family))
             })
             .collect();
         if fresh {
@@ -885,7 +897,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             state.selected = state.selected.saturating_sub(1);
         }
         let entered = if enter { filtered.get(state.selected).map(|r| r.family.clone()) } else { None };
-        (app_ref, filtered, query.is_empty(), state.selected, changed || toggled, entered)
+        (app_ref, filtered, !dedup, state.selected, changed || toggled, entered)
     };
     let list = |ui: &mut egui::Ui,
                 (app, filtered, all, selected, restart, entered): (
@@ -900,21 +912,42 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
         let mut chosen = entered;
+        let mut toggled_favorite: Option<String> = None;
         if filtered.is_empty() {
             let r = ui.label(tr("No matching fonts"));
             app.auto.add(&format!("{auto}.empty"), r.rect, "No matching fonts");
         }
-        let mut was_recent = false;
+        let mut prev_section: Option<effectcraft_engine::FontSection> = None;
         for (index, r) in filtered.iter().enumerate() {
-            if all && was_recent && !r.recent {
+            if all && prev_section.is_some_and(|s| s != r.section) {
                 ui.separator();
             }
-            was_recent = r.recent;
+            prev_section = Some(r.section);
             let row_width = ui.available_width();
-            let label_width = if preview { (row_width - 100.0).max(40.0) } else { row_width };
-            let resp = ui.add_sized([row_width, 24.0], egui::Button::selectable(index == selected, ""));
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), index == selected, &r.display));
-            let label_rect = Rect::from_min_size(resp.rect.min + vec2(5.0, 0.0), vec2(label_width - 5.0, resp.rect.height()));
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_width, 24.0), Sense::hover());
+            let star_rect = Rect::from_min_size(row_rect.min, vec2(22.0, row_rect.height()));
+            let pick_rect = Rect::from_min_max(pos2(star_rect.max.x, row_rect.min.y), row_rect.max);
+            let star_resp = ui.interact(star_rect, id.with(("font-star", index, &r.family)), Sense::click());
+            let pick_resp = ui.interact(pick_rect, id.with(("font-row", index, &r.family)), Sense::click());
+            let row_hovered = pick_resp.hovered() || star_resp.hovered();
+            if index == selected {
+                ui.painter().with_clip_rect(row_rect.intersect(ui.clip_rect())).rect_filled(row_rect, 2.0, t.row_selected);
+            } else if row_hovered {
+                ui.painter().with_clip_rect(row_rect.intersect(ui.clip_rect())).rect_filled(row_rect, 2.0, t.hover);
+            }
+            let star_tip = tr(if r.favorite { "Remove from favorites" } else { "Add to favorites" });
+            pick_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), index == selected, &r.display));
+            star_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{star_tip}: {}", r.display)));
+            if r.favorite || row_hovered || star_resp.has_focus() || index == selected {
+                crate::icons::paint(
+                    ui.painter(),
+                    star_rect.shrink(4.0),
+                    if r.favorite { crate::icons::Icon::StarFilled } else { crate::icons::Icon::Star },
+                    if r.favorite { t.accent } else { t.text_dim },
+                );
+            }
+            let label_width = if preview { (pick_rect.width() - 95.0).max(40.0) } else { pick_rect.width() };
+            let label_rect = Rect::from_min_size(pick_rect.min + vec2(2.0, 0.0), vec2((label_width - 2.0).max(20.0), pick_rect.height()));
             let name = drawn_font_name(ui.ctx(), r);
             ui.painter().with_clip_rect(label_rect.intersect(ui.clip_rect())).text(
                 label_rect.left_center(),
@@ -923,13 +956,14 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
                 Tokens::ui(12.0),
                 t.text,
             );
-            if ui.is_rect_visible(resp.rect) {
-                app.auto.add(&format!("{auto}.option.{}", r.family), resp.rect, &r.display);
+            if ui.is_rect_visible(row_rect) {
+                app.auto.add(&format!("{auto}.option.{}", r.family), pick_rect, &r.display);
+                app.auto.add(&format!("{auto}.star.{}", r.family), star_rect, star_tip);
             }
             if index == selected && (fresh || up || down) {
-                resp.scroll_to_me(None);
+                pick_resp.scroll_to_me(None);
             }
-            if preview && ui.is_rect_visible(resp.rect) {
+            if preview && ui.is_rect_visible(row_rect) {
                 let key = egui::Id::unique(("font-preview", &r.family));
                 let lines: std::sync::Arc<Vec<Vec<[f32; 2]>>> = match ui.data(|d| d.get_temp(key)) {
                     Some(l) => l,
@@ -940,9 +974,9 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
                     }
                 };
                 // Scaled and placed to fit the row's preview column, and clipped to the row (#577).
-                let room = Rect::from_min_max(pos2(resp.rect.max.x - 95.0, resp.rect.min.y + 1.0), pos2(resp.rect.max.x - 6.0, resp.rect.max.y - 1.0));
-                if let Some((k, o)) = fit_preview(&lines, room, resp.rect.center().y + 5.0) {
-                    let painter = ui.painter().with_clip_rect(resp.rect.intersect(ui.clip_rect()));
+                let room = Rect::from_min_max(pos2(row_rect.max.x - 95.0, row_rect.min.y + 1.0), pos2(row_rect.max.x - 6.0, row_rect.max.y - 1.0));
+                if let Some((k, o)) = fit_preview(&lines, room, row_rect.center().y + 5.0) {
+                    let painter = ui.painter().with_clip_rect(row_rect.intersect(ui.clip_rect()));
                     for poly in lines.iter() {
                         let pts: Vec<egui::Pos2> =
                             poly.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| (o + vec2(p[0], p[1]) * k).to_pos2()).collect();
@@ -950,14 +984,24 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
                     }
                 }
             }
-            if resp.clicked() {
+            if star_resp.clicked() {
+                toggled_favorite = Some(r.family.clone());
+            } else if pick_resp.clicked() {
                 chosen = Some(r.family.clone());
             }
-            resp.on_hover_text(name);
+            star_resp.on_hover_text(star_tip);
+            pick_resp.on_hover_text(name);
         }
-        chosen
+        (chosen, toggled_favorite)
     };
-    let chosen = header_menu(&search, &mut open, FONT_MENU_HEIGHT, header, list).flatten();
+    let (chosen, toggled_favorite) = header_menu(&search, &mut open, FONT_MENU_HEIGHT, header, list).unwrap_or((None, None));
+    if let Some(family) = toggled_favorite {
+        let ctx = ui.ctx().clone();
+        if let Err(e) = crate::menus::invoke(app, &ctx, "text.favoriteFont", json!({"family": family})) {
+            app.ui.status = e;
+        }
+        ui.memory_mut(|m| m.request_focus(search_id));
+    }
     if chosen.is_some() || !open || escape {
         ui.data_mut(|d| {
             d.insert_temp(id.with("open"), false);
@@ -1251,7 +1295,14 @@ mod tests {
         crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &Tokens::for_kind(Default::default()), "en");
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
-        let row = |display: &str| effectcraft_engine::FontRow { family: "Menu Name Test".into(), display: display.into(), recent: false, variable: false };
+        let row = |display: &str| effectcraft_engine::FontRow {
+            family: "Menu Name Test".into(),
+            display: display.into(),
+            recent: false,
+            favorite: false,
+            section: effectcraft_engine::FontSection::All,
+            variable: false,
+        };
         // U+F1234 is in a private use plane that no interface font maps.
         assert_eq!(drawn_font_name(&ctx, &row("Menu \u{F1234}")), "Menu Name Test");
         assert_eq!(drawn_font_name(&ctx, &row("Nom du menu")), "Nom du menu");

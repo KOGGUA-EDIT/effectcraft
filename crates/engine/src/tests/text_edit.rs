@@ -993,6 +993,27 @@ fn fonts_filter_variable_families() {
     assert!(menu.iter().any(|r| r.family == "Inter" && !r.variable));
 }
 
+#[test]
+fn fonts_command_tracks_and_filters_favorites() {
+    let mut s = Session::default();
+    assert!(s.execute("text.favoriteFont", json!({"family": "   "})).is_err());
+    let set = s.execute("text.favoriteFont", json!({"family": "JetBrains Mono", "favorite": true})).unwrap();
+    assert_eq!(set["favorite"], json!(true));
+    let all = s.execute("text.fonts", json!({})).unwrap();
+    let fams = all["families"].as_array().unwrap();
+    let flag = |name: &str| fams.iter().find(|f| f["family"] == name).map(|f| f["favorite"].clone());
+    assert_eq!(flag("JetBrains Mono"), Some(json!(true)));
+    assert_eq!(flag("Inter"), Some(json!(false)));
+    let favs = s.execute("text.fonts", json!({"favorites": true})).unwrap();
+    assert_eq!(favs["count"], json!(1));
+    assert_eq!(favs["families"][0]["family"], json!("JetBrains Mono"));
+    let none = s.execute("text.fonts", json!({"favorites": true, "query": "inter"})).unwrap();
+    assert_eq!(none["count"], json!(0));
+    let off = s.execute("text.favoriteFont", json!({"family": "JetBrains Mono"})).unwrap();
+    assert_eq!(off["favorite"], json!(false));
+    assert_eq!(s.execute("text.fonts", json!({"favorites": true})).unwrap()["count"], json!(0));
+}
+
 /// A variable font of `name` and `fvar` only: one `wght` axis 100..900 (default 300, style
 /// `Light`) and the named `instances` (style, `wght`), each with a PostScript name
 /// `<family without spaces>-<style without spaces>`.

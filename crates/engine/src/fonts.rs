@@ -20,15 +20,25 @@ pub fn font_features(family: &str, style: &str) -> Vec<String> {
     effectcraft_text::fonts::face(effectcraft_text::resolve(family, style).face).features()
 }
 
+/// Section of the Character panel's font menu a [`FontRow`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontSection {
+    Favorite,
+    Recent,
+    All,
+}
+
 /// One row of the Character panel's font menu.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontRow {
-    /// The family to apply (empty for the separator after the recent fonts).
+    /// The family to apply (empty for the separator between sections).
     pub family: String,
     /// What the menu shows: the English family name, or the font's own-language name when
     /// Settings ▸ Type ▸ Show Font Names in English is off.
     pub display: String,
     pub recent: bool,
+    pub favorite: bool,
+    pub section: FontSection,
     /// A variable font (the menu's Variable Fonts filter keeps only these).
     pub variable: bool,
 }
@@ -70,23 +80,33 @@ pub fn font_preview(family: &str, size: f64) -> Vec<Vec<[f32; 2]>> {
     out
 }
 
-/// The Character panel's font menu: the recent fonts (Settings ▸ Type ▸ Number of Recent Fonts
-/// to Display), a separator, then every family. Each row says whether the family is variable,
-/// for the menu's Variable Fonts filter.
+/// The Character panel's font menu: starred favorite fonts, a separator, recent fonts
+/// (Settings ▸ Type ▸ Number of Recent Fonts to Display, excluding already-starred families), a
+/// separator, then every family. Each row says whether the family is variable, for the menu's
+/// Variable Fonts filter.
 pub fn font_menu(prefs: &prefs::Prefs) -> Vec<FontRow> {
     let all = text_families();
     let native = if prefs.type_.font_names_in_english { Default::default() } else { effectcraft_text::fonts::native_families() };
     let variable = effectcraft_text::fonts::variable_families();
-    let row = |f: &String, recent: bool| FontRow {
+    let row = |f: &String, section: FontSection| FontRow {
         family: f.clone(),
         display: native.get(f).cloned().unwrap_or_else(|| f.clone()),
-        recent,
+        recent: section == FontSection::Recent,
+        favorite: prefs.is_font_favorite(f),
+        section,
         variable: variable.contains(f),
     };
-    let mut out: Vec<FontRow> = prefs.recent_fonts_shown().iter().filter(|f| all.contains(f)).map(|f| row(f, true)).collect();
+    let sep = || FontRow { family: String::new(), display: "-".into(), recent: false, favorite: false, section: FontSection::All, variable: false };
+    let mut out: Vec<FontRow> = prefs.font_favorites.iter().filter(|f| all.contains(f)).map(|f| row(f, FontSection::Favorite)).collect();
     if !out.is_empty() {
-        out.push(FontRow { family: String::new(), display: "-".into(), recent: false, variable: false });
+        out.push(sep());
     }
-    out.extend(all.iter().map(|f| row(f, false)));
+    let recents: Vec<FontRow> =
+        prefs.recent_fonts_shown().iter().filter(|f| all.contains(f) && !prefs.is_font_favorite(f)).map(|f| row(f, FontSection::Recent)).collect();
+    if !recents.is_empty() {
+        out.extend(recents);
+        out.push(sep());
+    }
+    out.extend(all.iter().map(|f| row(f, FontSection::All)));
     out
 }

@@ -297,6 +297,40 @@ fn effects_favorites_persist_across_sessions() {
     assert_eq!(reopen(&store).prefs.effects_favorites, ["ADBE Glo2", "ADBE Gaussian Blur 2"]);
 }
 
+/// Starred fonts persist across sessions, survive Reset All, drop empty/duplicate entries on
+/// load, and appear at the top of `font_menu` without duplicating in Recent.
+#[test]
+fn font_favorites_persist_across_sessions() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.prefs.push_recent_font("JetBrains Mono");
+    s.prefs.push_recent_font("Inter");
+    let r = s.execute("text.favoriteFont", json!({"family": "JetBrains Mono"})).unwrap();
+    assert_eq!(r["favorite"], json!(true));
+    let r = s.execute("text.favoriteFont", json!({"family": "Noto Serif", "favorite": true})).unwrap();
+    assert_eq!(r["favorite"], json!(true));
+    let reopen = |store: &Arc<MemoryConfig>| {
+        let mut s = Session { config: Some(store.clone()), ..Default::default() };
+        s.load_settings();
+        s
+    };
+    let mut s2 = reopen(&store);
+    assert_eq!(s2.prefs.font_favorites, ["JetBrains Mono", "Noto Serif"]);
+    let menu = crate::font_menu(&s2.prefs);
+    let fav_rows: Vec<&str> = menu.iter().filter(|r| r.section == crate::FontSection::Favorite).map(|r| r.family.as_str()).collect();
+    let rec_rows: Vec<&str> = menu.iter().filter(|r| r.section == crate::FontSection::Recent).map(|r| r.family.as_str()).collect();
+    assert_eq!(fav_rows, ["JetBrains Mono", "Noto Serif"]);
+    assert_eq!(rec_rows, ["Inter"], "starred fonts are not repeated under Recent");
+    assert_eq!(s2.execute("text.favoriteFont", json!({"family": "Noto Serif"})).unwrap()["favorite"], json!(false));
+    let mut s3 = reopen(&store);
+    assert_eq!(s3.prefs.font_favorites, ["JetBrains Mono"]);
+    s3.execute("prefs.reset", json!({})).unwrap();
+    assert!(s3.prefs.is_font_favorite("JetBrains Mono"), "Reset All keeps starred fonts");
+    let edited = store.read(PREFS_FILE).unwrap().replace("\"fontFavorites\": [", "\"fontFavorites\": [\"\", \"Inter\", \"Inter\", ");
+    store.write(PREFS_FILE, &edited).unwrap();
+    assert_eq!(reopen(&store).prefs.font_favorites, ["Inter", "JetBrains Mono"]);
+}
+
 /// Composition Settings presets the user saves live in the settings: they persist, a save with
 /// an existing name replaces it, they survive Reset All, and invalid ones (from a hand-edited
 /// settings file) are dropped on load.

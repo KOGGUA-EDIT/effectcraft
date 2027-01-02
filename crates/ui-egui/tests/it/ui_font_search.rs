@@ -278,3 +278,42 @@ fn font_menu_rescan_keeps_the_popup_and_the_variable_filter() {
     let rows = h.state().auto.query("character.font.option.");
     assert!(rows.iter().any(|r| r.label == "Inter"), "{:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
 }
+
+#[test]
+fn font_menu_stars_and_filters_favorites() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "Fav", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::Character);
+    h.run_steps(3);
+    let families = |h: &Harness<'_, EffectcraftApp>| -> Vec<String> {
+        h.state().auto.query("character.font.option.").iter().map(|e| e.id.trim_start_matches("character.font.option.").to_string()).collect()
+    };
+    click(&mut h, "character.font");
+    type_text(&mut h, "JetBrains");
+    click(&mut h, "character.font.star.JetBrains Mono");
+    assert!(h.state().auto.find("character.font.search").is_some(), "starring keeps the popup open");
+    assert!(h.state().session.prefs.is_font_favorite("JetBrains Mono"));
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter", "starring does not change the layer font");
+    key(&mut h, Key::Escape);
+    click(&mut h, "character.font");
+    h.run_steps(2);
+    click(&mut h, "character.font.favorites");
+    assert_eq!(families(&h), vec!["JetBrains Mono".to_string()]);
+    key(&mut h, Key::Escape);
+    click(&mut h, "character.font");
+    h.run_steps(2);
+    assert_eq!(families(&h), vec!["JetBrains Mono".to_string()], "favorites filter persists across reopen");
+    click(&mut h, "character.font.star.JetBrains Mono");
+    assert!(!h.state().session.prefs.is_font_favorite("JetBrains Mono"));
+    assert!(families(&h).is_empty());
+    assert!(h.state().auto.find("character.font.empty").is_some());
+    click(&mut h, "character.font.favorites");
+    type_text(&mut h, "JetBrains");
+    click(&mut h, "character.font.option.JetBrains Mono");
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono");
+}

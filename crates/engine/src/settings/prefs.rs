@@ -82,6 +82,8 @@ pub struct Prefs {
     pub recent_scripts: Vec<RecentScript>,
     /// Character panel: recently used font families, newest first.
     pub recent_fonts: Vec<String>,
+    /// Character panel: starred font families, in the order starred.
+    pub font_favorites: Vec<String>,
     /// Effects & Presets: the starred effects' ids, in the order starred.
     pub effects_favorites: Vec<String>,
     /// Preview panel: every shortcut's options.
@@ -125,6 +127,7 @@ impl Default for Prefs {
             recent_presets: vec![],
             recent_scripts: vec![],
             recent_fonts: vec![],
+            font_favorites: vec![],
             effects_favorites: vec![],
             preview: crate::preview::PreviewSettings::default(),
             custom_rgb: crate::viewer::CustomRgb::default(),

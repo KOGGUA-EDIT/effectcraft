@@ -98,7 +98,7 @@ pub use cmd::{animation_presets, text_presets};
 pub use doc_state::{CompSelection, EditorState, KeyClip, KeyMove, KeyRef, LinkClip, VertexRef};
 pub use error::{EngineError, Result};
 pub use event::Event;
-pub use fonts::{FontRow, font_features, font_menu, font_preview, font_styles, text_families};
+pub use fonts::{FontRow, FontSection, font_features, font_menu, font_preview, font_styles, text_families};
 pub use output_guard::OutputGuard;
 #[cfg(windows)]
 pub use services::windows_file_id;

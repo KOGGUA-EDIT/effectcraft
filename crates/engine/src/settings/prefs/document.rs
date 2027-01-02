@@ -1,5 +1,5 @@
 use super::choices::{APPEARANCE_MODES, DARK_THEMES, LANGUAGES, LIGHT_THEMES, THEMES, WINDOW_GRAPHICS, choices, is_choice, theme_family};
-use super::recent::{MAX_EFFECTS_FAVORITES, MAX_RECENT_SCRIPTS};
+use super::recent::{MAX_EFFECTS_FAVORITES, MAX_FONT_FAVORITES, MAX_RECENT_SCRIPTS};
 use super::sections::{CompPreset, default_labels, parse_hex};
 use super::{Appearance, General, Map, PREFS_VERSION, Prefs, Startup, Value, json};
 
@@ -139,6 +139,9 @@ impl Prefs {
         self.version = PREFS_VERSION;
         self.comp_presets.retain(CompPreset::is_valid);
         let mut seen = std::collections::HashSet::new();
+        self.font_favorites.retain(|f| !f.is_empty() && seen.insert(f.clone()));
+        self.font_favorites.truncate(MAX_FONT_FAVORITES);
+        let mut seen = std::collections::HashSet::new();
         self.effects_favorites.retain(|id| !id.is_empty() && seen.insert(id.clone()));
         self.effects_favorites.truncate(MAX_EFFECTS_FAVORITES);
         if !is_choice(WINDOW_GRAPHICS, &self.startup.window_graphics) {
@@ -260,6 +263,7 @@ impl Prefs {
                 recent_presets: std::mem::take(&mut self.recent_presets),
                 recent_scripts: std::mem::take(&mut self.recent_scripts),
                 recent_fonts: std::mem::take(&mut self.recent_fonts),
+                font_favorites: std::mem::take(&mut self.font_favorites),
                 effects_favorites: std::mem::take(&mut self.effects_favorites),
                 preview: std::mem::take(&mut self.preview),
                 comp_presets: std::mem::take(&mut self.comp_presets),

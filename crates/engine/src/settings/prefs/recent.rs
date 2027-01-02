@@ -15,6 +15,35 @@ impl Prefs {
         push_mru(&mut self.recent_fonts, family, 30);
     }
 
+    /// Is font `family` starred in the font menu?
+    pub fn is_font_favorite(&self, family: &str) -> bool {
+        self.font_favorites.iter().any(|f| f == family)
+    }
+
+    /// Star or un-star font `family` in the font menu; true when it is starred now.
+    pub fn set_font_favorite(&mut self, family: &str, favorite: bool) -> bool {
+        let family = family.trim();
+        if family.is_empty() {
+            return false;
+        }
+        if favorite {
+            if !self.is_font_favorite(family) {
+                self.font_favorites.push(family.to_string());
+                self.font_favorites.truncate(MAX_FONT_FAVORITES);
+            }
+            self.is_font_favorite(family)
+        } else {
+            self.font_favorites.retain(|f| f != family);
+            false
+        }
+    }
+
+    /// Star font `family` in the font menu, or un-star it; true when it is starred now.
+    pub fn toggle_font_favorite(&mut self, family: &str) -> bool {
+        let fav = !self.is_font_favorite(family.trim());
+        self.set_font_favorite(family, fav)
+    }
+
     /// Is effect `id` starred in Effects & Presets?
     pub fn is_effect_favorite(&self, id: &str) -> bool {
         self.effects_favorites.iter().any(|f| f == id)
@@ -76,6 +105,9 @@ impl RecentScript {
         }
     }
 }
+
+/// Most fonts the font menu keeps starred (a hand-edited settings file can hold more).
+pub(super) const MAX_FONT_FAVORITES: usize = 500;
 
 /// Most effects Effects & Presets keeps starred (a hand-edited settings file can hold more).
 pub(super) const MAX_EFFECTS_FAVORITES: usize = 1000;
