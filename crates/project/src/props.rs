@@ -58,7 +58,7 @@ pub struct Expression {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Property {
     pub uid: Uid,
     /// Stable id within its parent kind (`position`, `blurriness`…).
@@ -91,6 +91,38 @@ pub struct Property {
     /// Can't be keyframed (header-like values, e.g. Mask Mode). Shown without a stopwatch.
     #[serde(default)]
     pub static_only: bool,
+    /// The project swatch a colour property is linked to ([`crate::swatches`]): `value` holds the
+    /// swatch's colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<crate::swatches::SwatchId>,
+}
+
+/// The derived format, with `swatch` only when the property is linked: `Debug` text is hashed
+/// by keys saved before swatches existed (analysis keys of 0.22–0.24, disk cache content keys), so
+/// an unlinked property must print exactly as it did. Every field is named below, with no `..`, so
+/// a field added to [`Property`] doesn't compile until it is decided here whether it prints.
+impl std::fmt::Debug for Property {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Property { uid, match_id, name, value, keys, expr, ui, spatial, hold_only, three_d_only, two_d_only, shown_dims, static_only, swatch } = self;
+        let mut d = f.debug_struct("Property");
+        d.field("uid", uid)
+            .field("match_id", match_id)
+            .field("name", name)
+            .field("value", value)
+            .field("keys", keys)
+            .field("expr", expr)
+            .field("ui", ui)
+            .field("spatial", spatial)
+            .field("hold_only", hold_only)
+            .field("three_d_only", three_d_only)
+            .field("two_d_only", two_d_only)
+            .field("shown_dims", shown_dims)
+            .field("static_only", static_only);
+        if let Some(s) = swatch {
+            d.field("swatch", s);
+        }
+        d.finish()
+    }
 }
 
 impl Property {
@@ -110,6 +142,7 @@ impl Property {
             two_d_only: false,
             shown_dims: 0,
             static_only: false,
+            swatch: None,
         }
     }
     pub fn with_ui(mut self, ui: ParamUi) -> Property {
@@ -524,6 +557,22 @@ impl PropGroup {
             }
         }
     }
+    /// Visit properties in walk order without constructing paths.
+    pub fn visit_props<'a>(&'a self, f: &mut dyn FnMut(&'a Property)) {
+        self.any_prop(&mut |p| {
+            f(p);
+            false
+        });
+    }
+
+    /// Stop at the first matching property, including in nested groups.
+    pub fn any_prop<'a>(&'a self, predicate: &mut dyn FnMut(&'a Property) -> bool) -> bool {
+        self.children.iter().any(|c| match c {
+            Node::Prop(p) => predicate(p),
+            Node::Group(g) => g.any_prop(predicate),
+        })
+    }
+
     pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Property)) {
         for c in &mut self.children {
             match c {
@@ -550,16 +599,20 @@ impl PropGroup {
     /// with `uid`: portable between layers with the same structure (keyframe paste, pick-whip).
     pub fn match_path_of(&self, uid: Uid) -> Option<String> {
         for (i, c) in self.children.iter().enumerate() {
+            let rest = if c.uid() == uid {
+                None
+            } else if let Some(path) = c.as_group().and_then(|g| g.match_path_of(uid)) {
+                Some(path)
+            } else {
+                continue;
+            };
+            // Count siblings only on the target's ancestor chain.
             let n = self.children[..i].iter().filter(|o| o.match_id() == c.match_id()).count() + 1;
             let seg = if n == 1 { c.match_id().to_string() } else { format!("{}#{n}", c.match_id()) };
-            if c.uid() == uid {
-                return Some(seg);
-            }
-            if let Node::Group(g) = c
-                && let Some(p) = g.match_path_of(uid)
-            {
-                return Some(format!("{seg}/{p}"));
-            }
+            return Some(match rest {
+                Some(path) => format!("{seg}/{path}"),
+                None => seg,
+            });
         }
         None
     }
@@ -655,10 +708,7 @@ impl PropGroup {
     }
     /// Any property in this subtree animated (keys or expression).
     pub fn any_animated(&self) -> bool {
-        self.children.iter().any(|c| match c {
-            Node::Prop(p) => p.is_animated() || p.has_expression(),
-            Node::Group(g) => g.any_animated(),
-        })
+        self.any_prop(&mut |p| p.is_animated() || p.has_expression())
     }
     /// Re-assign fresh uids (after duplicating a subtree).
     pub fn reassign_uids(&mut self, next: &mut Uid) {

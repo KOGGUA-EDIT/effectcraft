@@ -1,5 +1,6 @@
 //! Small custom widgets in the motion-graphics app visual language.
 
+pub use crate::controls::EditorUi;
 use egui::{Align2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use effectcraft_project::ParamUi;
@@ -429,18 +430,19 @@ pub fn text_fit(p: &egui::Painter, pos: egui::Pos2, align: Align2, text: &str, f
 
 /// Rounded search field with a magnifier icon and a trailing clear button when non-empty.
 pub fn search_field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens) -> Response {
-    field(ui, rect, text, hint, t, true)
+    field(ui, rect, text, hint, t, true).response
 }
 
 /// Rounded text field.
 pub fn text_field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens) -> Response {
-    field(ui, rect, text, hint, t, false)
+    field(ui, rect, text, hint, t, false).response
 }
 
 /// The shared body of [`text_field`] and [`search_field`]: paints the rounded field (and, for
-/// `search`, a magnifier and a trailing clear button while `text` is non-empty), places a
-/// single-line `TextEdit` on `text` filling the inner rect, and returns its response.
-fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, search: bool) -> Response {
+/// `search`, a magnifier and a trailing clear button while `text` is non-empty), places a Craft
+/// inline `Input` on `text` inside the inner rect, and returns its [`crate::controls::Editor`].
+/// Keeps the editor events for callers that commit drafts on blur.
+pub(crate) fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, search: bool) -> crate::controls::Editor {
     let h = rect.height();
     ui.painter().rect_filled(rect, h / 2.0, t.field_bg);
     ui.painter().rect_stroke(rect, h / 2.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
@@ -448,26 +450,18 @@ fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, sea
         icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(12.0, 12.0)), Icon::Search, t.text_dim);
     }
     let show_clear = search && !text.is_empty() && rect.width() >= 48.0;
-    let left_pad = if search { 22.0 } else { 9.0 };
-    let right_pad = if show_clear { 22.0 } else { 8.0 };
+    // The compact inline field supplies six points of the inset on each side.
+    let left_pad = if search { 16.0 } else { 3.0 };
+    let right_pad = if show_clear { 16.0 } else { 2.0 };
     let inner = Rect::from_min_max(pos2(rect.min.x + left_pad, rect.min.y + 1.0), pos2((rect.max.x - right_pad).max(rect.min.x + left_pad), rect.max.y - 1.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    let mut resp = child.add(
-        egui::TextEdit::singleline(text)
-            .hint_text(hint)
-            .frame(egui::Frame::NONE)
-            .desired_width(inner.width())
-            // As tall as the field, so the text and the hint sit on its middle (they sat high, #581).
-            .min_size(inner.size())
-            .font(Tokens::ui(12.0))
-            .align(egui::Align2::LEFT_CENTER),
-    );
-    // The hint is the field's visible name (the caller can give it a better one).
-    crate::a11y::name(&resp, hint);
+    let id = child.next_auto_id();
+    let mut edit = crate::controls::Input::new(text).inline().hint_text(hint).at(&mut child, id, inner, false);
+    crate::a11y::name(&edit.response, hint);
 
     if show_clear {
         let clear_rect = Rect::from_center_size(pos2(rect.max.x - 11.0, rect.center().y), vec2(18.0, (h - 2.0).max(12.0)));
-        let clear_id = resp.id.with("clear");
+        let clear_id = edit.response.id.with("clear");
         let clear_label = crate::i18n::tr("Clear");
         let clear_resp = ui.interact(clear_rect, clear_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         clear_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), clear_label));
@@ -485,12 +479,12 @@ fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, t: &Tokens, sea
         focus_outline(ui, &clear_resp, t);
         if clear_resp.clicked() {
             text.clear();
-            resp.mark_changed();
-            resp.request_focus();
+            edit.response.mark_changed();
+            craft_ui::runtime::focus::request(ui.ctx(), craft_ui::runtime::focus::FocusTarget::Id(edit.response.id));
         }
         clear_resp.on_hover_text(clear_label);
     }
-    resp
+    edit
 }
 
 /// Dropdown-looking control ("Full ▾").
@@ -702,8 +696,8 @@ impl<'a> DragCheckbox<'a> {
 impl egui::Widget for DragCheckbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let before = *self.value;
-        let mut response = ui.add(egui::Checkbox::new(self.value, self.text));
-        // egui changes on release; our shared gesture changes on press and entry.
+        let mut response = ui.check(self.value, self.text);
+        // The checkbox changes on release; our shared gesture changes on press and entry.
         *self.value = before;
         response.flags.remove(egui::response::Flags::CHANGED);
         if response.clicked() {
@@ -1101,35 +1095,9 @@ pub fn check_label(on: bool, label: &str) -> String {
     if on { format!("✓ {label}") } else { format!("   {label}") }
 }
 
-/// The atom id of [`label_swatch`]'s slot inside a button, which [`paint_label_swatch`] looks
-/// up on the laid-out button.
-fn label_swatch_id() -> egui::IdSalt {
-    egui::IdSalt::new("label-swatch")
-}
-
-/// The colour swatch of a Label menu row, as an atom for its button: Label menus show each
-/// label's colour before its name (After Effects), so a label is picked by its colour. Paint it
-/// with [`paint_label_swatch`] once the button is laid out.
-pub fn label_swatch() -> egui::Atom<'static> {
-    egui::Atom::custom(label_swatch_id(), vec2(12.0, 12.0))
-}
-
-/// Paint the [`label_swatch`] of a laid-out button: label `l`'s colour, an empty box for None.
-pub fn paint_label_swatch(ui: &Ui, out: &egui::WidgetAtomResponse, l: effectcraft_engine::color::Label, t: &Tokens) {
-    let Some(r) = out.rect(label_swatch_id()) else { return };
-    let r = Rect::from_center_size(r.center(), vec2(11.0, 11.0));
-    if l == effectcraft_engine::color::Label::None {
-        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text_dim), StrokeKind::Inside);
-    } else {
-        ui.painter().rect_filled(r, 2.0, t.label(l));
-    }
-}
-
 /// A Label menu row: label `l`'s swatch then `name`, highlighted when it is the `current` label.
 pub fn label_entry(ui: &mut Ui, l: effectcraft_engine::color::Label, name: &str, current: bool, t: &Tokens) -> Response {
-    let out = egui::Button::selectable(current, (label_swatch(), name)).atom_ui(ui);
-    paint_label_swatch(ui, &out, l, t);
-    out.response
+    ui.add(crate::controls::Action::choice(current, name).label_color(l, t))
 }
 
 /// The open label menu `id` at `pos` (open it with [`open_popup`]): every label's swatch and its
@@ -1205,9 +1173,9 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
             for (i, o) in options.iter().enumerate() {
                 if o == "-" {
-                    ui.separator();
+                    ui.rule();
                 } else {
-                    let r = ui.add(egui::Button::selectable(current == Some(i), o).wrap());
+                    let r = ui.add(crate::controls::Action::choice(current == Some(i), o).wrap());
                     // The keyboard starts on the current entry (the first one, with none current).
                     if current == Some(i) || (current.is_none() && first) {
                         focus_when_opened(ui, id, &r);
@@ -1307,7 +1275,7 @@ fn popup_list_anchored<R>(
     let area_id = id.with("area");
     let first_layout = ui.ctx().memory(|m| m.area_rect(area_id)).is_none();
     let mut chosen = None;
-    // A bottom pivot moves the top edge with the height, so a list that grew since last frame
+    // A popup moves when the measured content differs from the estimate. A list that grew since last frame
     // is laid out again at its new height rather than drawn one frame off its rect.
     let area = egui::Area::new(area_id).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).max_height_from_constrain(above).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -1319,7 +1287,7 @@ fn popup_list_anchored<R>(
             });
         });
     });
-    if above && first_layout {
+    if first_layout {
         // The first pass only measures the list, drawn off the spot it ends up at: lay it out
         // again in this frame, so the rows (and what is registered for them) are where they stay.
         ui.ctx().request_discard("popup list measured");
@@ -2047,24 +2015,28 @@ mod tests {
     #[test]
     fn search_field_clear_button_clears_text_and_is_absent_when_empty() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         ctx.enable_accesskit();
         let t = Tokens::for_kind(Default::default());
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(220.0, 26.0));
         let click_pos = pos2(rect.max.x - 11.0, rect.center().y);
-        let click_events = || {
+        // Send press and release in separate frames because craft-ui's H0 hold_back_presses
+        // defers events arriving after a pointer press until the following frame.
+        let press_events = || {
             vec![
                 egui::Event::PointerMoved(click_pos),
                 egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-                egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
             ]
         };
+        let release_events =
+            || vec![egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }];
         let run_frame = |ctx: &egui::Context, text: &mut String, events: Vec<egui::Event>| -> (bool, bool, bool) {
             let mut changed = false;
             let mut focused = false;
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let r = search_field(ui, rect, text, "Search effects and presets", &t);
                 changed = r.changed();
-                focused = r.has_focus();
+                focused = craft_ui::runtime::focus::is_focused(ctx, r.id);
             });
             out.textures_delta.clear();
             let tree = out.platform_output.accesskit_update.expect("a frame drawn with the accessibility tree on");
@@ -2076,7 +2048,10 @@ mod tests {
         let mut empty = String::new();
         let (_, has_clear, _) = run_frame(&ctx, &mut empty, vec![]);
         assert!(!has_clear, "empty search field must not expose a Clear button");
-        let (changed, has_clear, _) = run_frame(&ctx, &mut empty, click_events());
+        let (changed, has_clear, _) = run_frame(&ctx, &mut empty, press_events());
+        assert!(!changed, "pressing the trailing edge of an empty search field must not mark changed");
+        assert!(!has_clear, "empty search field must keep the Clear button absent while pressing its right edge");
+        let (changed, has_clear, _) = run_frame(&ctx, &mut empty, release_events());
         assert!(!changed, "clicking the trailing edge of an empty search field must not mark changed");
         assert!(!has_clear, "empty search field must keep the Clear button absent after clicking its right edge");
 
@@ -2086,7 +2061,8 @@ mod tests {
         let (_, has_clear, _) = run_frame(&ctx, &mut query, vec![]);
         assert_eq!(query, "blur");
         assert!(has_clear, "non-empty search field should expose a Clear button");
-        let (changed, _, _) = run_frame(&ctx, &mut query, click_events());
+        let _ = run_frame(&ctx, &mut query, press_events());
+        let (changed, _, _) = run_frame(&ctx, &mut query, release_events());
         assert!(query.is_empty(), "clicking the trailing × clears the search query");
         assert!(changed, "clearing marks the search response as changed");
         let (_, has_clear, focused) = run_frame(&ctx, &mut query, vec![]);
