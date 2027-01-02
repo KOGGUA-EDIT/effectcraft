@@ -10,6 +10,7 @@
 //!   3D Camera Tracker / Roto Brush analyses, Content-Aware Fill, Scene Edit Detection) with a
 //!   progress bar and a cancel button, and the recently finished ones.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::media_browser as mb;
 use effectcraft_engine::project::ItemId;
@@ -225,7 +226,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             egui::DragAndDrop::set_payload(&ctx, DragPayload::Files(vec![e.path.clone()]));
         }
         crate::widgets::context_menu(&resp, |ui| {
-            let copy = ui.button(tr("Copy Source Path"));
+            let copy = ui.action(tr("Copy Source Path"));
             app.auto.add(&format!("mediaBrowser.entry.{}.copySourcePath", e.name), copy.rect, "Copy Source Path");
             if copy.clicked() {
                 if let Err(e) = crate::menus::invoke(app, &ctx, "mediaBrowser.copySourcePath", json!({"path": e.path})) {
@@ -233,15 +234,15 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 ui.close();
             }
-            if !e.is_dir && ui.button(tr("Import")).clicked() {
+            if !e.is_dir && ui.action(tr("Import")).clicked() {
                 actions.push(("mediaBrowser.import", json!({"paths": [e.path]})));
                 ui.close();
             }
-            if !e.is_dir && ui.button(tr("Import and Add to Composition")).clicked() {
+            if !e.is_dir && ui.action(tr("Import and Add to Composition")).clicked() {
                 actions.push(("mediaBrowser.import", json!({"paths": [e.path], "addToComp": true})));
                 ui.close();
             }
-            if e.is_dir && ui.button(tr("Add to Favorites")).clicked() {
+            if e.is_dir && ui.action(tr("Add to Favorites")).clicked() {
                 actions.push(("mediaBrowser.addFavorite", json!({"path": e.path})));
                 ui.close();
             }
@@ -276,19 +277,20 @@ fn rows_of(v: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// An editable comment field; returns the edited text when it changes, and the bottom of the
+/// An editable comment field; returns the edited text when it changes, and the full bounds of the
 /// field as drawn (it grows with a long comment, past the `r` it starts in).
-fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> (Option<String>, f32) {
+fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> (Option<String>, Rect) {
     let key = egui::Id::unique(("meta-comment", id));
     let mut buf: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| text.to_string());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-    let resp = child.add(egui::TextEdit::multiline(&mut buf).desired_width(r.width()).desired_rows(2).hint_text(tr("Add a comment")));
-    if resp.has_focus() || resp.changed() {
+    let edit = crate::controls::Input::new(&mut buf).multiline(2).desired_width(r.width()).hint_text(tr("Add a comment")).render(&mut child, false);
+    let resp = edit.response;
+    if edit.focused || resp.changed() {
         ui.data_mut(|d| d.insert_temp(key, buf.clone()));
     } else {
         ui.data_mut(|d| d.remove::<String>(key));
     }
-    ((resp.lost_focus() && buf != text).then_some(buf), resp.rect.max.y)
+    ((edit.finished && buf != text).then_some(buf), resp.rect)
 }
 
 pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
@@ -311,9 +313,9 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 
         section(&p, &mut y, &format!("{name} ({})", item["type"].as_str().unwrap_or("")));
         kit::label(ui, pos2(x0, y), "Comment", &t);
         let r = Rect::from_min_size(pos2(xv, y), vec2((rect.max.x - xv - 12.0).max(80.0), 40.0));
-        app.auto.add("metadata.itemComment", r, item["comment"].as_str().unwrap_or(""));
-        let (edited, bottom) = comment_field(ui, r, &format!("item{id}"), item["comment"].as_str().unwrap_or(""));
-        fields_end = fields_end.max(bottom);
+        let (edited, field) = comment_field(ui, r, &format!("item{id}"), item["comment"].as_str().unwrap_or(""));
+        app.auto.add("metadata.itemComment", field, item["comment"].as_str().unwrap_or(""));
+        fields_end = fields_end.max(field.max.y);
         if let Some(c) = edited {
             kit::exec(app, "project.setComment", json!({"items": [id], "comment": c}));
         }
@@ -336,9 +338,9 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 
     section(&p, &mut y, "Project");
     kit::label(ui, pos2(x0, y), "Comment", &t);
     let r = Rect::from_min_size(pos2(xv, y), vec2((rect.max.x - xv - 12.0).max(80.0), 40.0));
-    app.auto.add("metadata.projectComment", r, proj["comment"].as_str().unwrap_or(""));
-    let (edited, bottom) = comment_field(ui, r, "project", proj["comment"].as_str().unwrap_or(""));
-    fields_end = fields_end.max(bottom);
+    let (edited, field) = comment_field(ui, r, "project", proj["comment"].as_str().unwrap_or(""));
+    app.auto.add("metadata.projectComment", field, proj["comment"].as_str().unwrap_or(""));
+    fields_end = fields_end.max(field.max.y);
     if let Some(c) = edited {
         kit::exec(app, "project.setProjectComment", json!({"comment": c}));
     }
