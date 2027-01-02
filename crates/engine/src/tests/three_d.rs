@@ -186,17 +186,39 @@ fn environment_light_is_listed_and_takes_a_source_layer() {
 /// Environment Layer, and a dead id rendered as nothing at all (#2153).
 #[test]
 fn deleting_a_source_layer_clears_the_reference() {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::LayerId;
+    use effectcraft_time::Tick;
+
     let mut s = session();
     let sky = s.execute("layer.newSolid", json!({"width": 256, "height": 128, "name": "Sky"})).unwrap()["layer"].as_u64().unwrap();
     let env = s.execute("layer.newLight", json!({"kind": "Environment", "name": "Env"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.set", json!({"layer": env, "path": "lightOptions/source", "value": sky})).unwrap();
     assert_eq!(prop(&s, env, "lightOptions/source").as_layer(), Some(sky));
+    let other = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let keyed = LayerId(s.execute("layer.newLight", json!({"kind": "Environment"})).unwrap()["layer"].as_u64().unwrap());
+    // Only the key references the deleted layer. Its base value must survive.
+    let cid = s.active_comp_id().unwrap();
+    let light = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(keyed).unwrap();
+    let source = light.props.prop_mut("lightOptions/source").unwrap();
+    source.value = Value::Layer(Some(other));
+    source.keys.push(Keyframe::new(Tick::ZERO, Value::Layer(Some(sky))));
+    let before = s.active_comp().unwrap().clone();
     s.execute("edit.clear", json!({"layers": [sky]})).unwrap();
     assert_eq!(prop(&s, env, "lightOptions/source").as_layer(), None, "the reference goes with the layer");
+    let after = s.active_comp().unwrap().layers.clone();
+    let source = s.active_comp().unwrap().layer(keyed).unwrap().props.prop("lightOptions/source").unwrap();
+    assert_eq!(source.value.as_layer(), Some(other));
+    assert_eq!(source.keys[0].value, Value::Layer(None));
+    let unchanged = LayerId(other);
+    assert!(std::ptr::eq(before.layer(unchanged).unwrap(), s.active_comp().unwrap().layer(unchanged).unwrap()));
     // One history step with the delete, so undo brings both back.
     s.undo();
     assert_eq!(prop(&s, env, "lightOptions/source").as_layer(), Some(sky));
     assert!(s.active_comp().unwrap().layer(effectcraft_project::LayerId(sky)).is_some());
+    assert_eq!(s.active_comp().unwrap().layers, before.layers);
+    s.redo();
+    assert_eq!(s.active_comp().unwrap().layers, after);
 }
 
 /// #2436: only the Advanced 3D renderer lights with Environment lights, and new comps are
@@ -889,6 +911,43 @@ fn layout_panes_choose_their_view() {
     assert_eq!(back.views3d[&cid].pane(1), View3D::Bottom);
     let old: Views3D = serde_json::from_value(json!({"current": "Front"})).unwrap();
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
+}
+
+/// A 3D view lock (`view.lock`) belongs to one view of one comp: without `value` it flips the
+/// current view's lock, `view` names another view, and the lock follows its view when the
+/// viewer switches to it, while the same view of another comp stays unlocked.
+#[test]
+fn a_view_lock_belongs_to_its_view_in_its_comp() {
+    let mut s = session();
+    let locked = |s: &mut Session| s.execute("view.get3D", json!({})).unwrap()["locked"].as_bool().unwrap();
+    assert!(!locked(&mut s), "views start unlocked");
+    assert_eq!(s.execute("view.lock", json!({})).unwrap()["view"], "activeCamera", "the current view by default");
+    assert!(locked(&mut s));
+    s.execute("view.lock", json!({})).unwrap();
+    assert!(!locked(&mut s), "a second toggle unlocks it");
+    s.execute("view.lock", json!({"view": "custom1", "value": true})).unwrap();
+    s.execute("view.lock", json!({"view": "custom1", "value": true})).unwrap();
+    assert!(!locked(&mut s), "locking another view leaves the current one alone");
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    assert!(locked(&mut s), "`value` sets the lock, it does not flip it; the lock follows its view");
+    s.execute("comp.new", json!({"name": "D", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    assert!(!locked(&mut s), "another comp's Custom View 1 has its own lock");
+    assert!(s.execute("view.lock", json!({"view": "sideways"})).is_err());
+}
+
+/// The lock is the viewer's: commands (scripts, View ▸ Reset 3D View, the camera commands) still
+/// move a locked view, since they are chosen on purpose.
+#[test]
+fn commands_still_move_a_locked_view() {
+    let mut s = session();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    s.execute("view.lock", json!({"value": true})).unwrap();
+    let eye = |s: &Session| s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0).eye;
+    let before = eye(&s);
+    s.execute("camera.orbit", json!({"yaw": 20})).unwrap();
+    assert!(dist3(eye(&s), before) > 1.0, "the orbit moved the locked view");
 }
 
 fn views_of(s: &Session) -> effectcraft_render::three_d::Views3D {

@@ -4,6 +4,9 @@
 //! 3D views (Active Camera / Front / … / Custom View 3), camera tools (orbit, pan, dolly) and
 //! camera/light wireframes.
 
+use craft_keymap::mnemonic::literal;
+use craft_ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft_ui::menu::{Menu, MenuItem};
 use effectcraft_engine::commands::shape_tool::PaintKind;
 use effectcraft_engine::effects::puppet::PinKind;
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
@@ -1023,11 +1026,13 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         Vec::new()
     };
     let mut context_actions = Vec::new();
-    let menu = egui::Popup::context_menu(&resp).style(crate::widgets::menu_style);
-    let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
-    if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
-        let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
-        if !type_menu_layers.is_empty() {
+    // Type-tool commands still share the application's dynamic menu-bar
+    // entries, including their command availability and shortcut labels.
+    if !type_menu_layers.is_empty() {
+        let menu = egui::Popup::context_menu(&resp).style(crate::widgets::menu_style);
+        let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
+        if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
+            let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
             // The text layer that was right-clicked (the topmost one under the pointer) leads the
             // menu, as a right-click on an already selected layer keeps the selection's order.
             let mut layers = type_menu_layers.clone();
@@ -1035,78 +1040,103 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
                 layers[..=i].rotate_right(1);
             }
             super::viewer_text::context_menu(app, ui, &layers, &mut context_actions);
-            return;
-        }
-        if !hits.is_empty() {
-            ui.menu_button(crate::i18n::tr("Select"), |ui| {
-                crate::widgets::menu_scroll(ui, false, |ui| {
-                    for (id, name) in &hits {
-                        if ui.button(name).clicked() {
-                            context_actions.push(("layer.select".to_owned(), serde_json::json!({"layers":[id]})));
-                            ui.close();
-                        }
+        });
+    } else {
+        // The eyedropper owns its pointer release. Keep that point as the
+        // anchor until Craft dismisses the forwarded menu. Ordinary pointer
+        // and keyboard opens live in the viewer's own context slot.
+        let anchor_id = viewer.with("forwarded-menu");
+        let point = forwarded.or_else(|| ui.data(|d| d.get_temp::<Pos2>(anchor_id)));
+        let mut showing = point.is_some();
+        craft_ui::runtime::env::with_env(
+            ui,
+            |env| env.motion = Some(craft_behavior::MotionMode::Off),
+            |ui| {
+                let mut menu = Menu::context(crate::i18n::tr("Composition"), &resp).id(viewer.with("context"));
+                if let Some(at) = point {
+                    menu = menu.anchor(craft_ui::contract::overlay::Anchor::Point(at)).open(Bind::bound(&mut showing));
+                }
+                menu.show(ui, |ui, cx| {
+                    // Escape dismisses a pointer-opened menu, as the old popup did (see `track_menu`).
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        cx.request_close();
                     }
-                })
+                    let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
+                    if !hits.is_empty() {
+                        Menu::submenu_row(ui, crate::i18n::tr("Select"), |ui, _| {
+                            for (id, name) in &hits {
+                                if MenuItem::new(literal(name)).id(ui.make_persistent_id(("select-layer", id))).show(ui).ran {
+                                    context_actions.push(("layer.select".to_owned(), serde_json::json!({"layers":[id]})));
+                                }
+                            }
+                        });
+                        craft_ui::display::Divider::horizontal().show(ui);
+                    }
+                    if context_layers.is_empty() {
+                        super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
+                    } else {
+                        let caps = context_layers.iter().filter_map(|id| comp.layer(effectcraft_engine::project::LayerId(*id))).fold(
+                            super::timeline::LayerMenuCaps::default(),
+                            |mut caps, layer| {
+                                let c = super::timeline::LayerMenuCaps::of(&app.session.project, layer);
+                                caps.vector |= c.vector;
+                                caps.text |= c.text;
+                                caps.source |= c.source;
+                                caps.fit_mask |= c.fit_mask;
+                                caps
+                            },
+                        );
+                        super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
+                    }
+                    craft_ui::display::Divider::horizontal().show(ui);
+                    if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
+                        context_actions.push(action);
+                    }
+                    let preview = Menu::submenu_row(ui, literal(crate::i18n::command_label("", "Preview")), |ui, _| {
+                        let params = serde_json::json!({});
+                        let label = "Play Current Preview";
+                        let play = MenuItem::new(literal(&crate::i18n::context_item("playback.toggle", &params, label))).show(ui);
+                        app.auto.add_response("viewer.context.preview.play", &play.response, label);
+                        if play.ran {
+                            context_actions.push(("playback.toggle".into(), params.clone()));
+                        }
+                        for (key, command, label, checked) in [
+                            ("cacheWhenIdle", "playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
+                            ("audio", "playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
+                        ] {
+                            let response = MenuItem::new(literal(&crate::i18n::context_item(command, &params, label))).check(checked).show(ui);
+                            app.auto.add_response(&format!("viewer.context.preview.{key}"), &response.response, label);
+                            if response.ran {
+                                context_actions.push((command.into(), params.clone()));
+                            }
+                        }
+                    });
+                    app.auto.add_response("viewer.context.preview", &preview.response, "Preview");
+                    let layout = Menu::submenu_row(ui, literal(crate::i18n::command_label("", "Switch View Layout")), |ui, _| {
+                        for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
+                            let params = serde_json::json!({"views": views});
+                            let text = crate::i18n::context_item("view.layout", &params, label);
+                            let response = MenuItem::new(literal(&text)).radio_mark(app.session.state.view_layout.max(1) == views).show(ui);
+                            app.auto.add_response(&format!("viewer.context.layout.{views}"), &response.response, label);
+                            if response.ran {
+                                context_actions.push(("view.layout".into(), params));
+                            }
+                        }
+                    });
+                    app.auto.add_response("viewer.context.layout", &layout.response, "Switch View Layout");
+                });
+            },
+        );
+        if let Some(at) = point {
+            ui.data_mut(|d| {
+                if showing {
+                    d.insert_temp(anchor_id, at);
+                } else {
+                    d.remove::<Pos2>(anchor_id);
+                }
             });
-            ui.separator();
         }
-        if context_layers.is_empty() {
-            super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
-        } else {
-            let caps = context_layers.iter().filter_map(|id| comp.layer(effectcraft_engine::project::LayerId(*id))).fold(
-                super::timeline::LayerMenuCaps::default(),
-                |mut caps, layer| {
-                    let c = super::timeline::LayerMenuCaps::of(&app.session.project, layer);
-                    caps.vector |= c.vector;
-                    caps.text |= c.text;
-                    caps.source |= c.source;
-                    caps.fit_mask |= c.fit_mask;
-                    caps
-                },
-            );
-            super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
-        }
-        ui.separator();
-        if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
-            context_actions.push(action);
-            ui.close();
-        }
-        let preview = ui.menu_button(crate::i18n::command_label("", "Preview"), |ui| {
-            let params = serde_json::json!({});
-            let label = "Play Current Preview";
-            let play = ui.button(crate::i18n::context_item("playback.toggle", &params, label));
-            app.auto.add_response("viewer.context.preview.play", &play, label);
-            if play.clicked() {
-                context_actions.push(("playback.toggle".into(), params.clone()));
-                ui.close();
-            }
-            for (key, command, label, checked) in [
-                ("cacheWhenIdle", "playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
-                ("audio", "playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
-            ] {
-                let response = ui.selectable_label(checked, crate::i18n::context_item(command, &params, label));
-                app.auto.add_response(&format!("viewer.context.preview.{key}"), &response, label);
-                if response.clicked() {
-                    context_actions.push((command.into(), params.clone()));
-                    ui.close();
-                }
-            }
-        });
-        app.auto.add_response("viewer.context.preview", &preview.response, "Preview");
-        let layout = ui.menu_button(crate::i18n::command_label("", "Switch View Layout"), |ui| {
-            for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
-                let params = serde_json::json!({"views": views});
-                let text = crate::i18n::context_item("view.layout", &params, label);
-                let response = ui.selectable_label(app.session.state.view_layout.max(1) == views, text);
-                app.auto.add_response(&format!("viewer.context.layout.{views}"), &response, label);
-                if response.clicked() {
-                    context_actions.push(("view.layout".into(), params));
-                    ui.close();
-                }
-            }
-        });
-        app.auto.add_response("viewer.context.layout", &layout.response, "Switch View Layout");
-    });
+    }
     for (id, params) in context_actions {
         match crate::menus::invoke(app, &ctx, &id, params) {
             // The edit starts typing at once, as a double-click on the text does.
@@ -1125,6 +1155,11 @@ const COMP_ENTRIES: [(&str, &str, &str, bool); 4] = [
     ("revealComp", "comp.revealInProject", "Reveal Composition in Project", false),
 ];
 
+fn comp_entry_params(session: &effectcraft_engine::Session, comp: effectcraft_engine::project::ItemId, at_shown_time: bool) -> serde_json::Value {
+    if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { serde_json::json!({"comp": comp.0}) }
+}
+
+/// Composition entries inside a Craft `Menu` (`Menu::context`).
 pub(crate) fn comp_entries(
     ui: &mut egui::Ui,
     auto: &mut crate::automation::Registry,
@@ -1135,11 +1170,32 @@ pub(crate) fn comp_entries(
     let params = serde_json::json!({"comp": comp.0});
     let mut picked = None;
     for (key, command, label, at_shown_time) in COMP_ENTRIES {
-        let response = ui.button(crate::i18n::context_item(command, &params, label));
-        auto.add(&format!("{scope}.{key}"), response.rect, label);
+        let response = MenuItem::new(literal(&crate::i18n::context_item(command, &params, label))).show(ui);
+        auto.add_response(&format!("{scope}.{key}"), &response.response, label);
+        if response.ran {
+            picked = Some((command.to_owned(), comp_entry_params(session, comp, at_shown_time)));
+        }
+    }
+    picked
+}
+
+/// Composition entries inside the egui panel ≡ menu popup, using `EditorUi::action` so hover,
+/// focus highlight and row metrics match its sibling panel-menu rows.
+pub(crate) fn comp_panel_entries(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    session: &effectcraft_engine::Session,
+    scope: &str,
+    comp: effectcraft_engine::project::ItemId,
+) -> Option<(String, serde_json::Value)> {
+    use crate::controls::EditorUi as _;
+    let params = serde_json::json!({"comp": comp.0});
+    let mut picked = None;
+    for (key, command, label, at_shown_time) in COMP_ENTRIES {
+        let response = ui.action(crate::i18n::context_item(command, &params, label));
+        auto.add_response(&format!("{scope}.{key}"), &response, label);
         if response.clicked() {
-            let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
-            picked = Some((command.to_owned(), params));
+            picked = Some((command.to_owned(), comp_entry_params(session, comp, at_shown_time)));
         }
     }
     picked
@@ -1190,12 +1246,38 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
     let gid = egui::Id::unique("viewer-gesture");
+    // A previous pan may have ended over another panel. A press with no drag running cannot belong
+    // to it, whatever the tool or button.
+    let mut stored = ui.data(|d| d.get_temp::<Gesture>(gid));
+    if matches!(stored, Some(Gesture::Pan { .. })) && !resp.dragged() && ui.input(|i| i.pointer.any_pressed()) {
+        ui.data_mut(|d| d.remove::<Gesture>(gid));
+        stored = None;
+    }
+    // The gesture a drag is running; a Space-pan, say, stays one after Space goes up. None on the
+    // frame the drag starts (`phase_dragstart` has not stored its gesture yet), nor when the middle
+    // button takes the drag over (`middle_pan`, later in this pass).
+    let (middle, primary) = ui.input(|i| (i.pointer.middle_down(), i.pointer.primary_down() || i.pointer.primary_released()));
+    let running = stored.filter(|_| resp.dragged() && !resp.drag_started() && (primary || !middle));
+    // Whether Rotate's arrow is the pointer: during a turn, or idle with the Rotation tool.
+    let turning = match &running {
+        Some(g) => matches!(g, Gesture::Rotate { .. }),
+        None => app.ui.tool == Tool::Rotate && !app.ui.viewer.roi_draw && (resp.hovered() || resp.dragged()) && !super::space_hand(&ctx) && !middle,
+    };
+    // An armed pick keeps its crosshair uncovered.
+    let picking = app.ui.fx_pick.is_some() || app.ui.text_color_pick.is_some() || crate::color_picker::eyedropper_armed(&ctx);
     if let Some(hp) = hover_pos {
         app.pointer_comp = Some({
             let c = map.to_comp(hp);
             [c[0] as f32, c[1] as f32]
         });
         let cursor = match app.ui.tool {
+            Tool::Rotate if matches!(running, Some(Gesture::Pan { .. })) => egui::CursorIcon::Grabbing,
+            // Painted only inside the window: a drag can leave it, or wrap at a monitor edge, and
+            // the system pointer then has to stay visible.
+            _ if turning && !picking && ctx.content_rect().contains(hp) => {
+                tools::paint_cursor(&ctx, hp, Tool::Rotate.icon(), vec2(8.0, 8.0));
+                egui::CursorIcon::None
+            }
             Tool::Hand => egui::CursorIcon::Grab,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
             Tool::Type | Tool::TypeVertical => super::viewer_text::type_tool_cursor(app, ectx, &map, &ctx, hp),
@@ -1712,7 +1794,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             }),
             // The cursor variants turn about / pan at / dolly towards the point under the press;
             // the engine resolves it on the first step and the drag keeps it (`pivot`).
-            t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),
+            t if t.is_camera() => camera_gesture(app, v.cid, tool, map.to_comp(press)),
             Tool::Selection if super::tracker::hit_at(&track_hits, press).is_some() => {
                 let hit = super::tracker::hit_at(&track_hits, press);
                 track_cur.zip(hit).and_then(|((tl, tu), hit)| {
@@ -1808,6 +1890,35 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
         (depth / ZONE).clamp(-3.0, 3.0) * 400.0
     };
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
+}
+
+/// The drag a camera tool starts at `cursor`. A locked 3D view (`view.lock`) keeps still under the
+/// camera tools, and so does the camera layer on the Active Camera view: the drag starts nothing
+/// and the status line says why, once.
+fn camera_gesture(app: &mut EffectcraftApp, cid: effectcraft_engine::project::ItemId, tool: Tool, cursor: [f64; 2]) -> Option<Gesture> {
+    (!view_locked(app, cid)).then_some(Gesture::Camera { tool, cursor, pivot: None })
+}
+
+/// Whether the current 3D view of comp `cid` is locked (`view.lock`) against a camera tool's drag; the
+/// status line then says so.
+fn view_locked(app: &mut EffectcraftApp, cid: effectcraft_engine::project::ItemId) -> bool {
+    let locked = app.session.state.views3d.get(&cid).is_some_and(|vs| vs.is_locked(vs.current));
+    if locked {
+        app.ui.status = crate::i18n::tr("This 3D view is locked").to_string();
+    }
+    locked
+}
+
+/// One frame of a camera tool's drag that started at `cursor` and works about `pivot`, once known.
+/// A view locked while the drag is under way (`view.lock` from a script: the camera commands do not
+/// read the lock) ends the drag, as a locked view starts none: the camera stays where the lock found
+/// it and the status line says why, once.
+fn camera_step(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, tool: Tool, (cursor, pivot): ([f64; 2], Option<[f64; 3]>), d: egui::Vec2, merge: String) {
+    if view_locked(app, v.cid) {
+        ui.data_mut(|dd| dd.remove::<Gesture>(v.gid));
+    } else if let Some(found) = camera_drag(app, tool, cursor, pivot, d, v.zoom, merge) {
+        ui.data_mut(|dd| dd.insert_temp(v.gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
+    }
 }
 
 /// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
@@ -2008,11 +2119,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                         .execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge, "editAllSelected": true}));
                 }
             }
-            Gesture::Camera { tool, cursor, pivot } => {
-                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
-                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
-                }
-            }
+            Gesture::Camera { tool, cursor, pivot } => camera_step(app, ui, v, tool, (cursor, pivot), resp.drag_delta(), merge),
             Gesture::Create { tool, start } => {
                 if let Some(d) = shape_drag(app, tool, start, cpt, mods) {
                     draw_shape_ghost(&painter, &map, app, &d, &t);
@@ -2578,7 +2685,8 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let text = painter.layout_no_wrap(crate::i18n::tr("Caching frames").to_string(), Tokens::ui(10.5), t.text_dim);
         let r = Rect::from_min_size(area.min + vec2(8.0, 8.0), vec2(text.size().x + 30.0, 18.0));
         painter.rect_filled(r, 9.0, Color32::from_black_alpha(140));
-        ui.put(Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(10.0, 10.0)), egui::Spinner::new().size(10.0).color(t.cache_green));
+        use craft_ui::contract::Show;
+        craft_ui::display::Spinner::new().show_at(ui, Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(10., 10.)));
         painter.galley(pos2(r.min.x + 22.0, r.center().y - text.size().y / 2.0), text, t.text_dim);
     }
     if app.video_preview_off().is_some() {

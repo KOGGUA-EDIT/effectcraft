@@ -382,6 +382,28 @@ fn pick_whip_expressions_evaluate() {
     assert_eq!(value(&s, a, "transform/rotation").as_f64(), 12.0);
 }
 
+#[test]
+fn pick_whip_follows_a_track_point_on_this_layer_and_another() {
+    let mut s = super::session();
+    s.execute("comp.new", json!({"name": "C", "width": 200, "height": 200, "frameRate": 30, "duration": 2})).unwrap();
+    let src = s.execute("layer.newSolid", json!({"name": "Src", "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let dst = s.execute("layer.newSolid", json!({"color": "#000000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("track.new", json!({"layer": src})).unwrap();
+    let point = "motionTrackers/#1/#1/featureCenter";
+    let position = "transform/position";
+    let reference = "motionTrackers.tracker1.trackPoint1.featureCenter";
+    for (layer, prefix) in [(src, ""), (dst, "thisComp.layer(\"Src\").")] {
+        let args = json!({"layer": layer, "path": position, "target": {"layer": src, "path": point}});
+        assert_eq!(s.execute("prop.pickWhip", args).unwrap(), format!("{prefix}{reference}"));
+    }
+    for center in [[12.0, 34.0], [56.0, 78.0]] {
+        s.execute("prop.set", json!({"layer": src, "path": point, "value": center})).unwrap();
+        assert_eq!(value(&s, src, position).as_vec2(), center);
+        assert_eq!(value(&s, dst, position).as_vec2(), center);
+    }
+    assert_eq!(s.execute("expr.errors", json!({})).unwrap()["count"], 0);
+}
+
 /// The expression error bar's list: evaluation errors and syntax errors, with the layer and
 /// property they belong to.
 #[test]
@@ -751,4 +773,38 @@ fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
     let exporter = super::FileExporter::default();
     let err = exporter.staged_movie(&job, 8, &mut |_, _| true).unwrap_err();
     assert_eq!(err, "composition not found");
+}
+
+#[test]
+fn free_memory_readings_are_reused_until_they_expire() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    let reads = std::cell::Cell::new(0);
+    let reads = &reads;
+    let read = |value| {
+        move || {
+            reads.set(reads.get() + 1);
+            value
+        }
+    };
+    assert_eq!(super::cached_reading(&slot, t0, ttl, read(Some(10))), Some(10));
+    assert_eq!(super::cached_reading(&slot, t0 + ttl - Duration::from_millis(1), ttl, read(Some(20))), Some(10), "still fresh");
+    assert_eq!(reads.get(), 1);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(None)), None, "expired: read again, and an unknown reading is kept too");
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(Some(30))), None);
+    assert_eq!(reads.get(), 2);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl * 2, ttl, read(Some(40))), Some(40));
+}
+
+#[test]
+fn a_zero_age_read_bypasses_a_fresh_reading_and_refreshes_it() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(64)), Some(64), "admission's reading");
+    assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4)), Some(4), "the CPU cap reads now, not admission's");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0)), Some(4), "the next job's admission gets the newer reading");
 }
